@@ -1105,7 +1105,7 @@ class StoriesOSCApp:
             return ""
         if local_npc and str(npc.get("enemy_key") or "") != str((remote.get("npc") or {}).get("enemy_key") or ""):
             return ""
-        if not self.last_avatar_id or remote.get("combat_runtime_avatar_id") != self.last_avatar_id:
+        if not self.last_avatar_id or self.last_avatar_id in {"—", "Build & Test / local"} or remote.get("combat_runtime_avatar_id") != self.last_avatar_id:
             return ""
         if remote.get("combat_runtime_session") != self.sam_client_session:
             return ""
@@ -1145,7 +1145,10 @@ class StoriesOSCApp:
             return True
         self._pvp_last_attack_pulse = (tier, now)
         event_id = new_event_id("pvpattempt")
-        self.sam_client.pvp_attack_attempt(tier, event_id, runtime_id=runtime_id)
+        if mixed:
+            self.sam_client.pvp_attack_attempt(tier, event_id, runtime_id=runtime_id)
+        else:
+            self.sam_client.pvp_attack_attempt(tier, event_id)
         self._append_activity(
             "COMBAT",
             f"{tier.title()} Player attack touched another avatar — resolving source identity as {event_id}.",
@@ -1412,6 +1415,11 @@ class StoriesOSCApp:
         cfg = self.config.get("sam", {})
         if not bool(cfg.get("enabled", False)) or not str(cfg.get("token") or "").strip():
             return
+        if event_name in {"avatar_change", "npc_mode_enabled", "npc_mode_disabled", "combat_toggle"}:
+            invalidate = getattr(self.sam_client, "invalidate_contact_context", None)
+            if callable(invalidate):
+                invalidate()
+            self._pvp_last_attack_pulse = None
         self.sam_local_dirty = True
         self.sam_last_event_name = str(event_name or "state_change")
         self.sam_last_event_vrc_trigger = bool(vrc_trigger)
@@ -1508,12 +1516,19 @@ class StoriesOSCApp:
         self.sam_client.sync(self._build_sam_sync_payload())
 
     def _handle_sam_event(self, event: SamEvent) -> None:
+        if event.kind in {"pvp_handshake", "helpful_item"}:
+            epoch = event.data.get("_contact_epoch")
+            if epoch is not None and epoch != getattr(self.sam_client, "contact_epoch", None):
+                self.combat_pending_events.pop(str(event.data.get("event_id") or ""), None)
+                self.sam_client.pull()
+                return
         if not event.ok:
             if event.kind == "pvp_handshake":
                 event_id = str(event.data.get("event_id") or "unknown")
                 self.combat_pending_events.pop(event_id, None)
                 self._append_activity("COMBAT HOLD", f"PvP {event.source} {event_id}: {event.message}")
                 self.sam_status_label.configure(text=f"PvP identity hold: {event.message}", foreground=THEME["yellow"])
+                self.sam_client.pull()
                 return
             if event.kind == "helpful_item":
                 self._append_activity("ITEM ERROR", event.message)
@@ -1582,7 +1597,21 @@ class StoriesOSCApp:
             reason = str(event.data.get("reason_code") or "awaiting_counterpart")
             queue_ms = int(event.data.get("client_queue_ms", 0) or 0)
             if pending:
-                self._append_activity("COMBAT", f"PvP {event.source} {event_id}: {reason}; client queue {queue_ms}ms.")
+                deadline = float(event.data.get("_deadline") or 0)
+                rid = str(event.data.get("_runtime_id") or "")
+                epoch = event.data.get("_contact_epoch")
+                if event_id != "unknown" and epoch is not None and time.monotonic() < deadline:
+                    def poll_contact():
+                        if (epoch == self.sam_client.contact_epoch
+                                and (not rid or rid == self._mixed_runtime_id())):
+                            self.sam_client.pvp_status(event_id, runtime_id=rid, source=event.source, deadline=deadline, epoch=epoch)
+                        else:
+                            self.combat_pending_events.pop(event_id, None)
+                    self.root.after(500, poll_contact)
+                    return
+                self.combat_pending_events.pop(event_id, None)
+                self._append_activity("COMBAT HOLD", f"Contact {event_id}: result unconfirmed; refresh before retrying.")
+                self.sam_client.pull()
                 return
             self.combat_pending_events.pop(event_id, None)
             if event.data.get("resolution_uncertain"):
@@ -1614,8 +1643,8 @@ class StoriesOSCApp:
                 return
             if event.data.get("pending") and eid and time.monotonic() < deadline:
                 def poll_item():
-                    if rid == self._mixed_runtime_id():
-                        self.sam_client.helpful_item_status(eid, runtime_id=rid, source=event.source, deadline=deadline)
+                    if rid == self._mixed_runtime_id() and event.data.get("_contact_epoch") == self.sam_client.contact_epoch:
+                        self.sam_client.helpful_item_status(eid, runtime_id=rid, source=event.source, deadline=deadline, epoch=event.data["_contact_epoch"])
                 self.root.after(400, poll_item)
                 return
             result_code = int(event.data.get("result_code", 0) or 0)

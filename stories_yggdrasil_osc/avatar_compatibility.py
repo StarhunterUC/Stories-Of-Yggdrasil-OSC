@@ -78,10 +78,12 @@ class UnityAvatarCompatibility:
     values: dict[str, Any] = field(default_factory=dict)
     saw_protected_input: bool = False
     _logged_blocks: set[str] = field(default_factory=set)
+    _explicit_fields: set[str] = field(default_factory=set)
 
     def reset(self, avatar_id: str = "") -> None:
         self.avatar_id = str(avatar_id or "")
         self.values.clear()
+        self._explicit_fields.clear()
         self.saw_protected_input = False
         self._logged_blocks.clear()
 
@@ -106,6 +108,8 @@ class UnityAvatarCompatibility:
         field_name = MARKER_FIELDS.get(str(name or ""))
         if not field_name:
             return False
+        if field_name != "beacon":
+            self._explicit_fields.add(field_name)
         if field_name in {"present", "schema_valid"}:
             self.values[field_name] = _as_bool(value)
         else:
@@ -125,18 +129,18 @@ class UnityAvatarCompatibility:
                 if protocol21 and _as_int(self.values.get("tb", 0)) == 18
                 and _as_int(self.values.get("protocol", 0)) == 21 else 0
             )
-            self.values.update(
-                {
-                    "present": True,
-                    "major": 0,
-                    "minor": 5,
-                    "patch": 10,
-                    "tb": 18 if protocol21 else 17,
-                    "tb_revision": prior_revision if protocol21 else 5,
-                    "protocol": 21 if protocol21 else 20,
-                    "schema_valid": True,
-                }
-            )
+            fallback = {
+                "present": True, "major": 0, "minor": 5, "patch": 10,
+                "tb": 18 if protocol21 else 17,
+                "tb_revision": prior_revision if protocol21 else 5,
+                "protocol": 21 if protocol21 else 20,
+                "schema_valid": True,
+            }
+            # A periodic beacon is only a late-start fallback. Never overwrite
+            # explicit version, protocol or schema-invalid declarations.
+            for key, value in fallback.items():
+                if key not in self._explicit_fields:
+                    self.values[key] = value
             self._logged_blocks.clear()
         return True
 

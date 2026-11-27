@@ -50,6 +50,8 @@ class SamClient:
         self._next_poll_at = 0.0
 
         self._last_revision = -1
+        self._last_full_state_at = time.monotonic()
+        self._contact_epoch = 0
         self._last_combat_enabled = False
         self._last_state_changed_at = 0.0
         self._consecutive_poll_failures = 0
@@ -71,6 +73,8 @@ class SamClient:
             self._config = dict(config)
             self._next_poll_at = 0.0
             if old_token != new_token or old_base != new_base:
+                self._contact_epoch += 1
+                self._last_full_state_at = 0.0
                 self._last_revision = -1
                 self._last_combat_enabled = False
                 self._consecutive_poll_failures = 0
@@ -136,12 +140,26 @@ class SamClient:
         # applying damage twice.
         self._commands.put(("combat_event", dict(payload)))
 
+    @property
+    def contact_epoch(self) -> int:
+        with self._lock:
+            return self._contact_epoch
+
+    def invalidate_contact_context(self) -> None:
+        with self._lock:
+            self._contact_epoch += 1
+
+    def pvp_status(self, event_id: str, *, runtime_id: str, source: str, deadline: float, epoch: int) -> None:
+        self._commands.put(("pvp_status", {"event_id": str(event_id), "runtime_id": runtime_id,
+                                           "_source": source, "_deadline": deadline, "_contact_epoch": epoch}))
+
     def pvp_attack_attempt(self, tier: str, event_id: str, *, runtime_id: str = "") -> None:
         self._commands.put(("pvp_attack_attempt", {
             "tier": str(tier or "average"),
             "event_id": str(event_id),
             "runtime_id": str(runtime_id),
             "_queued_monotonic": time.monotonic(),
+            "_contact_epoch": self.contact_epoch,
         }))
 
     def pvp_hit_receipt(self, tier: str, event_id: str, *, runtime_id: str = "") -> None:
@@ -150,6 +168,7 @@ class SamClient:
             "event_id": str(event_id),
             "runtime_id": str(runtime_id),
             "_queued_monotonic": time.monotonic(),
+            "_contact_epoch": self.contact_epoch,
         }))
 
     def helpful_item_self_use(self, item_id: int, event_id: str, *, runtime_id: str = "") -> None:
@@ -158,6 +177,7 @@ class SamClient:
             "event_id": str(event_id),
             "runtime_id": str(runtime_id),
             "_queued_monotonic": time.monotonic(),
+            "_contact_epoch": self.contact_epoch,
         }))
 
     def helpful_item_attempt(self, item_id: int, event_id: str, *, runtime_id: str = "") -> None:
@@ -166,6 +186,7 @@ class SamClient:
             "event_id": str(event_id),
             "runtime_id": str(runtime_id),
             "_queued_monotonic": time.monotonic(),
+            "_contact_epoch": self.contact_epoch,
         }))
 
     def helpful_item_receipt(self, item_id: int, event_id: str, *, runtime_id: str = "") -> None:
@@ -174,11 +195,12 @@ class SamClient:
             "event_id": str(event_id),
             "runtime_id": str(runtime_id),
             "_queued_monotonic": time.monotonic(),
+            "_contact_epoch": self.contact_epoch,
         }))
 
-    def helpful_item_status(self, event_id: str, *, runtime_id: str, source: str, deadline: float) -> None:
+    def helpful_item_status(self, event_id: str, *, runtime_id: str, source: str, deadline: float, epoch: int) -> None:
         self._commands.put(("helpful_item_status", {"event_id": str(event_id), "runtime_id": runtime_id,
-                                                   "_source": source, "_deadline": deadline}))
+                                                   "_source": source, "_deadline": deadline, "_contact_epoch": epoch}))
 
     def restore_npc_hp(self, payload: dict[str, Any]) -> None:
         self._commands.put(("npc_restore_hp", dict(payload)))
@@ -556,31 +578,45 @@ class SamClient:
                 result,
                 source="combat_event",
             )
-        elif command in {"pvp_attack_attempt", "pvp_hit_receipt"}:
-            body = {k:v for k,v in payload.items() if k != "_queued_monotonic"}
+        elif command in {"pvp_attack_attempt", "pvp_hit_receipt", "pvp_status"}:
+            body = {k: v for k, v in payload.items() if not k.startswith("_")}
             event_id = str(body.get("event_id") or "")
-            queue_ms = max(0, round((time.monotonic() - float(payload.get("_queued_monotonic", time.monotonic()))) * 1000))
-            path = "/pvp/attempt" if command == "pvp_attack_attempt" else "/pvp/receipt"
-            # Never convert old queued Contacts into fresh server-side evidence.
-            if queue_ms >= 2500:
-                self._emit("pvp_handshake", False, f"Contact expired in Desktop queue ({queue_ms}ms); no request sent.", {"event_id": event_id, "client_queue_ms": queue_ms, "reason_code": "client_queue_expired"}, source=command)
+            rid = str(body.get("runtime_id") or "")
+            now = time.monotonic()
+            epoch = int(payload.get("_contact_epoch", -1))
+            source = str(payload.get("_source") or command)
+            deadline = float(payload.get("_deadline") or now + 10)
+            queue_ms = max(0, round((now - float(payload.get("_queued_monotonic", now))) * 1000))
+            meta = {"event_id": event_id, "client_queue_ms": queue_ms, "_runtime_id": rid,
+                    "_contact_epoch": epoch, "_deadline": deadline}
+            if epoch != self.contact_epoch:
+                self._emit("pvp_handshake", False, "Contact belongs to a previous local context; no request sent.", meta, source=source)
                 return
             try:
-                result = self._request("POST", path, payload=body, use_auth=True, timeout=5.0)
+                if command == "pvp_status":
+                    if now >= deadline:
+                        result = {"pending": True, "applied": None, "reason_code": "status_deadline"}
+                    else:
+                        result = self._request("GET", "/pvp/status?" + urllib.parse.urlencode({"event_id": event_id}), use_auth=True, timeout=3.0)
+                elif queue_ms >= 2500:
+                    result = {"pending": False, "applied": False, "reason_code": "client_queue_expired", "message": f"Contact expired in Desktop queue ({queue_ms}ms); no request sent."}
+                else:
+                    path = "/pvp/attempt" if command == "pvp_attack_attempt" else "/pvp/receipt"
+                    result = self._request("POST", path, payload=body, use_auth=True, timeout=5.0)
+                self._emit("pvp_handshake", True, str(result.get("message") or "Contact status."), {**result, **meta}, source=source)
             except Exception as exc:
-                self._emit("pvp_handshake", False, str(exc), {"event_id": event_id, "client_queue_ms": queue_ms}, source=command)
-                return
-            result = dict(result)
-            result["event_id"] = event_id
-            result["client_queue_ms"] = queue_ms
-            self._emit("pvp_handshake", True, str(result.get("message") or "PvP Contact registered."), result, source=command)
+                self._emit("pvp_handshake", False, str(exc), meta, source=source)
         elif command in {"helpful_item_self", "helpful_item_attempt", "helpful_item_receipt", "helpful_item_status"}:
             eid = str(payload.get("event_id") or "")
             rid = str(payload.get("runtime_id") or "")
             source = str(payload.get("_source") or command)
             now = time.monotonic()
             deadline = float(payload.get("_deadline") or now + 10)
-            meta = {"event_id": eid, "_runtime_id": rid, "_deadline": deadline}
+            epoch = int(payload.get("_contact_epoch", -1))
+            meta = {"event_id": eid, "_runtime_id": rid, "_deadline": deadline, "_contact_epoch": epoch}
+            if epoch != self.contact_epoch:
+                self._emit("helpful_item", False, "Item belongs to a previous local context; no request sent.", meta, source=source)
+                return
             try:
                 if command == "helpful_item_status":
                     if now >= deadline:
@@ -658,7 +694,8 @@ class SamClient:
     def _poll_path(self) -> str:
         # After any outage request the complete authoritative state once instead
         # of trusting a conditional revision response from before the gap.
-        if self._last_revision < 0 or self._consecutive_poll_failures > 0:
+        if (self._last_revision < 0 or self._consecutive_poll_failures > 0
+                or time.monotonic() - self._last_full_state_at >= 15.0):
             return "/state"
         query = urllib.parse.urlencode(
             {"after_revision": int(self._last_revision)}
@@ -731,11 +768,10 @@ class SamClient:
 
             try:
                 recovering = self._consecutive_poll_failures > 0
-                result = self._request(
-                    "GET",
-                    self._poll_path(),
-                    use_auth=True,
-                )
+                path = self._poll_path()
+                result = self._request("GET", path, use_auth=True)
+                if path == "/state" and isinstance(result.get("state"), dict):
+                    self._last_full_state_at = time.monotonic()
                 prior_failures = self._consecutive_poll_failures
                 self._consecutive_poll_failures = 0
                 self._last_poll_error = ""
