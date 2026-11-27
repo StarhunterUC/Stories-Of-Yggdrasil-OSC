@@ -1564,10 +1564,15 @@ class StoriesOSCApp:
             attacker = str(event.data.get("attacker_name") or event.data.get("attacker_character") or "Player")
             target = str(event.data.get("target_name") or event.data.get("target_character") or "target")
             message = str(event.data.get("message") or event.message or "")
-            if applied:
+            if event.data.get("ability_outcome"):
+                # A resisted or zero-effect cast still committed the caster cost
+                # and recast. Refresh both clients rather than presenting a hold.
+                self._append_activity("COMBAT" if applied else "COMBAT INFO", message or "Paired ability resolved.")
+                self.sam_client.pull()
+            elif applied:
                 self._append_activity("COMBAT", message or f"{attacker} hit {target} for {damage:,} damage.")
                 self.sam_client.pull()
-            elif not applied:
+            else:
                 self._append_activity("COMBAT HOLD", message or "PvP Contact could not be attributed safely.")
             return
         if event.kind == "helpful_item":
