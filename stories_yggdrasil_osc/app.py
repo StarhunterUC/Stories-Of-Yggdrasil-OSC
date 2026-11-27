@@ -892,6 +892,8 @@ class StoriesOSCApp:
     def _helpful_runtime_id(self, item_id: int) -> str:
         remote = getattr(self, "remote_state", {}) or {}
         policy = remote.get("paired_abilities") or {}
+        if not self._paired_release_ready(remote, helpful=True):
+            return ""
         if not isinstance(policy, dict) or item_id not in policy.get("helpful_item_ids", []):
             return ""
         if bool(self.config.get("npc_mode", {}).get("enabled")) or remote.get("profile_mode") != "player":
@@ -1094,9 +1096,24 @@ class StoriesOSCApp:
         self._append_activity("COMBAT", f"{name} {'cast intent' if local else 'Contact receipt'} submitted: {event_id}.")
         return True
 
+    @staticmethod
+    def _paired_release_ready(remote: dict, *, helpful: bool = False) -> bool:
+        caps = remote.get("osc_release")
+        if not isinstance(caps, dict):
+            return False
+        revision = caps.get("handshake_revision")
+        if type(revision) is not int or revision < 11 or caps.get("protocol") != 21:
+            return False
+        required = ("pvp_handshake", "mixed_npc_sessions", "paired_abilities_opt_in", "event_status_lookup")
+        if helpful:
+            required += ("helpful_item_routes", "helpful_item_self")
+        return all(caps.get(key) is True for key in required)
+
     def _mixed_runtime_id(self) -> str:
         """Only use the runtime generation acknowledged for this exact profile."""
         remote = getattr(self, "remote_state", {}) or {}
+        if not self._paired_release_ready(remote):
+            return ""
         npc = self.config.get("npc_mode", {})
         local_npc = bool(npc.get("enabled", False))
         if not remote.get("mixed_npc_session"):

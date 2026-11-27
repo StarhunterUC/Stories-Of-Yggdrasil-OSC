@@ -96,7 +96,7 @@ required_markers = {
     "stories_yggdrasil_osc/avatar_compatibility.py": [
         "MIN_UNITY_PROTOCOL = 20",
         "MAX_UNITY_PROTOCOL = 21",
-        'RECOMMENDED_UNITY_TOOL = "0.5.10-TB18.2"',
+        'RECOMMENDED_UNITY_TOOL = "0.5.12-TB19"',
         "SoY_UnitySchemaValid",
         "SoY_UnityMarkerBeacon",
     ],
@@ -114,6 +114,8 @@ required_markers = {
         "def _submit_helpful_item_touch",
         "def _submit_helpful_item_receipt",
         "def _submit_pvp_attack_attempt",
+        "def _paired_release_ready",
+        "osc_release",
         "pvp_hit_receipt",
         "protocol21_handshake",
         "is_physical_helpful_item",
