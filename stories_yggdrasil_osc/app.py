@@ -970,6 +970,10 @@ class StoriesOSCApp:
             "status_applied", "status_expired", "statuses_cleared", "external_status_active",
             "external_status_cleared", "combat_toggle", "hit_contact", "status_contact",
         }:
+            if result.event == "status_contact" and isinstance((getattr(self, "remote_state", {}) or {}).get("paired_abilities"), dict):
+                self.controller.telemetry["status_event"] = ""
+                self._append_activity("COMBAT HOLD", "Unpaired status Contact held in paired ability session.")
+                return
             source = str(result.metadata.get("source") or "")
             is_vrc_trigger = source in {"direct", "external", "binary_contact_bus"}
             self._schedule_sam_sync(
@@ -999,6 +1003,9 @@ class StoriesOSCApp:
                 action_id = int(result.metadata.get(field, 0) or 0)
                 if action_id <= 0:
                     continue
+                if field in {"spell_cast_type", "technick_use_type", "spell_type", "technick_type"}:
+                    if self._submit_paired_ability(field, action_id):
+                        break
                 if field == "item_use_type" and is_physical_helpful_item(action_id):
                     # Protocol 21: selector/menu intent equips/arms the prop only.
                     # Inventory consumption waits for a physical Head interaction.
@@ -1032,6 +1039,34 @@ class StoriesOSCApp:
             consume_alignment()
         else:
             self.controller.telemetry["damage_source_enemy"] = False
+
+    def _submit_paired_ability(self, field: str, action_id: int) -> bool:
+        remote = getattr(self, "remote_state", {}) or {}
+        policy = remote.get("paired_abilities")
+        if not isinstance(policy, dict):
+            return False
+        local = field in {"spell_cast_type", "technick_use_type"}
+        kind = "spell" if field.startswith("spell") else "technick"
+        # Guard stances are self-actions, not paired attacks.
+        if local and kind == "technick" and action_id in policy.get("local_guard_ids", []):
+            return False
+        self.controller.telemetry[field] = 0
+        key = f"{kind}:{action_id}"
+        name = (policy.get("allowed") or {}).get(key)
+        runtime_id = self._mixed_runtime_id()
+        if not name:
+            self._append_activity("COMBAT HOLD", f"{key} is not yet supported in paired ability sessions.")
+            return True
+        if self.avatar_compatibility.protocol != 21 or not runtime_id or not bool(getattr(self.state, "combat_enabled", False)):
+            self._append_activity("COMBAT HOLD", f"{name}: awaiting confirmed Protocol 21 combat runtime.")
+            return True
+        event_id = new_event_id("abilityattempt" if local else "abilityreceipt")
+        if local:
+            self.sam_client.pvp_attack_attempt(key, event_id, runtime_id=runtime_id)
+        else:
+            self.sam_client.pvp_hit_receipt(key, event_id, runtime_id=runtime_id)
+        self._append_activity("COMBAT", f"{name} {'cast intent' if local else 'Contact receipt'} submitted: {event_id}.")
+        return True
 
     def _mixed_runtime_id(self) -> str:
         """Only use the runtime generation acknowledged for this exact profile."""
