@@ -889,6 +889,17 @@ class StoriesOSCApp:
             lambda p=parameter: self._send_parameter(p, ITEM_RESULT_IDLE),
         )
 
+    def _helpful_runtime_id(self, item_id: int) -> str:
+        remote = getattr(self, "remote_state", {}) or {}
+        policy = remote.get("paired_abilities") or {}
+        if not isinstance(policy, dict) or item_id not in policy.get("helpful_item_ids", []):
+            return ""
+        if bool(self.config.get("npc_mode", {}).get("enabled")) or remote.get("profile_mode") != "player":
+            return ""
+        if self.avatar_compatibility.protocol != 21 or not bool(getattr(self.state, "combat_enabled", False)):
+            return ""
+        return self._mixed_runtime_id()
+
     def _submit_helpful_item_touch(self, result: EventResult) -> bool:
         item_id = int(result.metadata.get("item_id", 0) or 0)
         if not is_physical_helpful_item(item_id):
@@ -901,17 +912,22 @@ class StoriesOSCApp:
             self._pulse_helpful_item_result("helpful_item_use_result", 3)
             return True
 
+        runtime_id = self._helpful_runtime_id(item_id)
+        if not runtime_id:
+            self._append_activity("ITEM HOLD", "Helpful item requires a supported item and confirmed paired Player runtime.")
+            self._pulse_helpful_item_result("helpful_item_use_result", 5)
+            return True
         scope = str(result.metadata.get("scope") or "").strip().lower()
         event_id = new_event_id("helpitem")
         if scope == "self":
-            self.sam_client.helpful_item_self_use(item_id, event_id)
+            self.sam_client.helpful_item_self_use(item_id, event_id, runtime_id=runtime_id)
             self._append_activity(
                 "ITEM",
                 f"Submitted self-use of {helpful_item_name(item_id) or ('item ' + str(item_id))} as {event_id}.",
             )
             return True
         if scope == "other":
-            self.sam_client.helpful_item_attempt(item_id, event_id)
+            self.sam_client.helpful_item_attempt(item_id, event_id, runtime_id=runtime_id)
             self._append_activity(
                 "ITEM",
                 f"Registered physical {helpful_item_name(item_id) or ('item ' + str(item_id))} attempt on another Head as {event_id}.",
@@ -925,8 +941,13 @@ class StoriesOSCApp:
             return False
         if self.avatar_compatibility.protocol != 21:
             return True
+        runtime_id = self._helpful_runtime_id(item_id)
+        if not runtime_id:
+            self._append_activity("ITEM HOLD", "Incoming helpful item requires a confirmed paired Player runtime.")
+            self._pulse_helpful_item_result("helpful_item_receive_result", 5)
+            return True
         event_id = new_event_id("helpitemrecv")
-        self.sam_client.helpful_item_receipt(item_id, event_id)
+        self.sam_client.helpful_item_receipt(item_id, event_id, runtime_id=runtime_id)
         self._append_activity(
             "ITEM",
             f"Reported incoming {helpful_item_name(item_id) or ('item ' + str(item_id))} Head contact as {event_id}.",
@@ -1005,6 +1026,11 @@ class StoriesOSCApp:
                     continue
                 if field in {"spell_cast_type", "technick_use_type", "spell_type", "technick_type"}:
                     if self._submit_paired_ability(field, action_id):
+                        break
+                if field in {"item_use_type", "item_type"} and (is_physical_helpful_item(action_id) or isinstance((getattr(self, "remote_state", {}) or {}).get("paired_abilities"), dict)):
+                    self.controller.telemetry[field] = 0
+                    if not is_physical_helpful_item(action_id):
+                        self._append_activity("ITEM HOLD", "This item is not supported by paired Contact authority.")
                         break
                 if field == "item_use_type" and is_physical_helpful_item(action_id):
                     # Protocol 21: selector/menu intent equips/arms the prop only.
@@ -1491,7 +1517,10 @@ class StoriesOSCApp:
                 return
             if event.kind == "helpful_item":
                 self._append_activity("ITEM ERROR", event.message)
-                self._pulse_helpful_item_result("helpful_item_use_result", 6)
+                if event.data.get("_runtime_id") == self._mixed_runtime_id() and event.data.get("_runtime_id"):
+                    parameter = "helpful_item_receive_result" if event.source == "helpful_item_receipt" else "helpful_item_use_result"
+                    self._pulse_helpful_item_result(parameter, 5)
+                self.sam_client.pull()
                 self.sam_status_label.configure(text=f"Helpful-item error: {event.message}", foreground=THEME["yellow"])
                 return
             if event.kind == "combat_event":
@@ -1576,21 +1605,30 @@ class StoriesOSCApp:
                 self._append_activity("COMBAT HOLD", message or "PvP Contact could not be attributed safely.")
             return
         if event.kind == "helpful_item":
-            result_code = int(event.data.get("result_code", 0) or 0)
-            item_name = str(event.data.get("item_name") or "")
-            applied = bool(event.data.get("applied", False))
-            pending = bool(event.data.get("pending", False))
-            if event.source == "helpful_item_receipt":
-                if result_code > 0:
-                    self._pulse_helpful_item_result("helpful_item_receive_result", result_code)
-            elif result_code > 0:
-                self._pulse_helpful_item_result("helpful_item_use_result", result_code)
-            if not pending:
-                self._append_activity(
-                    "ITEM" if applied else "ITEM INFO",
-                    str(event.data.get("message") or event.message or (item_name + " processed.")),
-                )
+            rid = str(event.data.get("_runtime_id") or "")
+            eid = str(event.data.get("event_id") or "")
+            deadline = float(event.data.get("_deadline") or 0)
+            if not rid or rid != self._mixed_runtime_id():
+                self._append_activity("ITEM INFO", "Item response belongs to a previous runtime; refreshing without avatar result pulse.")
                 self.sam_client.pull()
+                return
+            if event.data.get("pending") and eid and time.monotonic() < deadline:
+                def poll_item():
+                    if rid == self._mixed_runtime_id():
+                        self.sam_client.helpful_item_status(eid, runtime_id=rid, source=event.source, deadline=deadline)
+                self.root.after(400, poll_item)
+                return
+            result_code = int(event.data.get("result_code", 0) or 0)
+            message = str(event.data.get("message") or event.message or "Helpful item processed.")
+            if event.data.get("pending"):
+                result_code = 5
+                message = "Item result not confirmed; refresh before trying another Contact."
+            elif not result_code:
+                result_code = 6 if event.data.get("reason_code") == "expired" else 5
+            parameter = "helpful_item_receive_result" if event.source == "helpful_item_receipt" else "helpful_item_use_result"
+            self._pulse_helpful_item_result(parameter, result_code)
+            self._append_activity("ITEM" if event.data.get("applied") else "ITEM INFO", message)
+            self.sam_client.pull()
             return
         if event.kind == "npc_catalog":
             rows = event.data.get("enemies") if isinstance(event.data.get("enemies"), list) else []

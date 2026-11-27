@@ -152,23 +152,33 @@ class SamClient:
             "_queued_monotonic": time.monotonic(),
         }))
 
-    def helpful_item_self_use(self, item_id: int, event_id: str) -> None:
+    def helpful_item_self_use(self, item_id: int, event_id: str, *, runtime_id: str = "") -> None:
         self._commands.put(("helpful_item_self", {
             "item_id": int(item_id),
             "event_id": str(event_id),
+            "runtime_id": str(runtime_id),
+            "_queued_monotonic": time.monotonic(),
         }))
 
-    def helpful_item_attempt(self, item_id: int, event_id: str) -> None:
+    def helpful_item_attempt(self, item_id: int, event_id: str, *, runtime_id: str = "") -> None:
         self._commands.put(("helpful_item_attempt", {
             "item_id": int(item_id),
             "event_id": str(event_id),
+            "runtime_id": str(runtime_id),
+            "_queued_monotonic": time.monotonic(),
         }))
 
-    def helpful_item_receipt(self, item_id: int, event_id: str) -> None:
+    def helpful_item_receipt(self, item_id: int, event_id: str, *, runtime_id: str = "") -> None:
         self._commands.put(("helpful_item_receipt", {
             "item_id": int(item_id),
             "event_id": str(event_id),
+            "runtime_id": str(runtime_id),
+            "_queued_monotonic": time.monotonic(),
         }))
+
+    def helpful_item_status(self, event_id: str, *, runtime_id: str, source: str, deadline: float) -> None:
+        self._commands.put(("helpful_item_status", {"event_id": str(event_id), "runtime_id": runtime_id,
+                                                   "_source": source, "_deadline": deadline}))
 
     def restore_npc_hp(self, payload: dict[str, Any]) -> None:
         self._commands.put(("npc_restore_hp", dict(payload)))
@@ -564,51 +574,28 @@ class SamClient:
             result["event_id"] = event_id
             result["client_queue_ms"] = queue_ms
             self._emit("pvp_handshake", True, str(result.get("message") or "PvP Contact registered."), result, source=command)
-        elif command == "helpful_item_self":
-            result = self._request(
-                "POST",
-                "/helpful-item/self",
-                payload=payload,
-                use_auth=True,
-                timeout=5.0,
-            )
-            self._emit(
-                "helpful_item",
-                True,
-                str(result.get("message") or "Helpful item self-use processed."),
-                result,
-                source="helpful_item_self",
-            )
-        elif command == "helpful_item_attempt":
-            result = self._request(
-                "POST",
-                "/helpful-item/attempt",
-                payload=payload,
-                use_auth=True,
-                timeout=5.0,
-            )
-            self._emit(
-                "helpful_item",
-                True,
-                str(result.get("message") or "Helpful item attempt registered."),
-                result,
-                source="helpful_item_attempt",
-            )
-        elif command == "helpful_item_receipt":
-            result = self._request(
-                "POST",
-                "/helpful-item/receipt",
-                payload=payload,
-                use_auth=True,
-                timeout=5.0,
-            )
-            self._emit(
-                "helpful_item",
-                True,
-                str(result.get("message") or "Helpful item receipt processed."),
-                result,
-                source="helpful_item_receipt",
-            )
+        elif command in {"helpful_item_self", "helpful_item_attempt", "helpful_item_receipt", "helpful_item_status"}:
+            eid = str(payload.get("event_id") or "")
+            rid = str(payload.get("runtime_id") or "")
+            source = str(payload.get("_source") or command)
+            now = time.monotonic()
+            deadline = float(payload.get("_deadline") or now + 10)
+            meta = {"event_id": eid, "_runtime_id": rid, "_deadline": deadline}
+            try:
+                if command == "helpful_item_status":
+                    if now >= deadline:
+                        result = {"pending": True, "applied": None, "result_code": 5}
+                    else:
+                        result = self._request("GET", "/pvp/status?" + urllib.parse.urlencode({"event_id": eid}), use_auth=True, timeout=3.0)
+                elif not rid or now - float(payload.get("_queued_monotonic", 0)) >= 2.5:
+                    result = {"pending": False, "applied": False, "result_code": 6, "message": "Helpful item expired in Desktop queue; no request sent."}
+                else:
+                    path = {"helpful_item_self": "/helpful-item/self", "helpful_item_attempt": "/helpful-item/attempt", "helpful_item_receipt": "/helpful-item/receipt"}[command]
+                    body = {k: v for k, v in payload.items() if not k.startswith("_")}
+                    result = self._request("POST", path, payload=body, use_auth=True, timeout=5.0)
+                self._emit("helpful_item", True, str(result.get("message") or "Helpful item status."), {**result, **meta}, source=source)
+            except Exception as exc:
+                self._emit("helpful_item", False, str(exc), meta, source=source)
         elif command == "npc_restore_hp":
             result = self._request("POST", "/sync", payload=payload, use_auth=True)
             self._remember_state_response(result)
