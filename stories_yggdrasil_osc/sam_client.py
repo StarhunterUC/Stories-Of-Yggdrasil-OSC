@@ -140,12 +140,14 @@ class SamClient:
         self._commands.put(("pvp_attack_attempt", {
             "tier": str(tier or "average"),
             "event_id": str(event_id),
+            "_queued_monotonic": time.monotonic(),
         }))
 
     def pvp_hit_receipt(self, tier: str, event_id: str) -> None:
         self._commands.put(("pvp_hit_receipt", {
             "tier": str(tier or "average"),
             "event_id": str(event_id),
+            "_queued_monotonic": time.monotonic(),
         }))
 
     def helpful_item_self_use(self, item_id: int, event_id: str) -> None:
@@ -542,36 +544,24 @@ class SamClient:
                 result,
                 source="combat_event",
             )
-        elif command == "pvp_attack_attempt":
-            result = self._request(
-                "POST",
-                "/pvp/attempt",
-                payload=payload,
-                use_auth=True,
-                timeout=5.0,
-            )
-            self._emit(
-                "pvp_handshake",
-                True,
-                str(result.get("message") or "PvP attack attempt registered."),
-                result,
-                source="pvp_attack_attempt",
-            )
-        elif command == "pvp_hit_receipt":
-            result = self._request(
-                "POST",
-                "/pvp/receipt",
-                payload=payload,
-                use_auth=True,
-                timeout=5.0,
-            )
-            self._emit(
-                "pvp_handshake",
-                True,
-                str(result.get("message") or "PvP hit receipt processed."),
-                result,
-                source="pvp_hit_receipt",
-            )
+        elif command in {"pvp_attack_attempt", "pvp_hit_receipt"}:
+            body = {k:v for k,v in payload.items() if k != "_queued_monotonic"}
+            event_id = str(body.get("event_id") or "")
+            queue_ms = max(0, round((time.monotonic() - float(payload.get("_queued_monotonic", time.monotonic()))) * 1000))
+            path = "/pvp/attempt" if command == "pvp_attack_attempt" else "/pvp/receipt"
+            # Never convert old queued Contacts into fresh server-side evidence.
+            if queue_ms >= 2500:
+                self._emit("pvp_handshake", False, f"Contact expired in Desktop queue ({queue_ms}ms); no request sent.", {"event_id": event_id, "client_queue_ms": queue_ms, "reason_code": "client_queue_expired"}, source=command)
+                return
+            try:
+                result = self._request("POST", path, payload=body, use_auth=True, timeout=5.0)
+            except Exception as exc:
+                self._emit("pvp_handshake", False, str(exc), {"event_id": event_id, "client_queue_ms": queue_ms}, source=command)
+                return
+            result = dict(result)
+            result["event_id"] = event_id
+            result["client_queue_ms"] = queue_ms
+            self._emit("pvp_handshake", True, str(result.get("message") or "PvP Contact registered."), result, source=command)
         elif command == "helpful_item_self":
             result = self._request(
                 "POST",

@@ -1035,7 +1035,8 @@ class StoriesOSCApp:
 
     def _submit_pvp_attack_attempt(self, result: EventResult) -> bool:
         if self.avatar_compatibility.protocol != 21:
-            return False
+            self._append_activity("COMBAT HOLD", f"PvP attempt not submitted: avatar protocol {self.avatar_compatibility.protocol!r}; Protocol 21 required.")
+            return True
         # A physical contact can emit multiple same-tier local transitions in a
         # single sword swing. Suppress these at the source; Sam.py independently
         # deduplicates same authenticated device pulses and remains authoritative.
@@ -1051,6 +1052,7 @@ class StoriesOSCApp:
                 self._pvp_npc_hold_logged_at = now
             return True
         if not bool(getattr(self.state, "combat_enabled", False)):
+            self._append_activity("COMBAT HOLD", "PvP attempt not submitted: local RP Combat disabled.")
             return True
         tier = str(result.metadata.get("tier") or "average").strip().lower()
         if tier not in {"weak", "average", "strong", "critical"}:
@@ -1398,7 +1400,9 @@ class StoriesOSCApp:
     def _handle_sam_event(self, event: SamEvent) -> None:
         if not event.ok:
             if event.kind == "pvp_handshake":
-                self._append_activity("COMBAT HOLD", event.message)
+                event_id = str(event.data.get("event_id") or "unknown")
+                self.combat_pending_events.pop(event_id, None)
+                self._append_activity("COMBAT HOLD", f"PvP {event.source} {event_id}: {event.message}")
                 self.sam_status_label.configure(text=f"PvP identity hold: {event.message}", foreground=THEME["yellow"])
                 return
             if event.kind == "helpful_item":
@@ -1461,7 +1465,16 @@ class StoriesOSCApp:
         if event.kind == "pvp_handshake":
             pending = bool(event.data.get("pending", False))
             applied = bool(event.data.get("applied", False))
+            event_id = str(event.data.get("event_id") or "unknown")
+            reason = str(event.data.get("reason_code") or "awaiting_counterpart")
+            queue_ms = int(event.data.get("client_queue_ms", 0) or 0)
             if pending:
+                self._append_activity("COMBAT", f"PvP {event.source} {event_id}: {reason}; client queue {queue_ms}ms.")
+                return
+            self.combat_pending_events.pop(event_id, None)
+            if event.data.get("resolution_uncertain"):
+                self._append_activity("COMBAT HOLD", f"PvP {event_id}: resolution uncertain; refresh before retrying.")
+                self.sam_client.pull()
                 return
             damage = int(event.data.get("damage", 0) or 0)
             attacker = str(event.data.get("attacker_name") or event.data.get("attacker_character") or "Player")
