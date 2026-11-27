@@ -1033,6 +1033,23 @@ class StoriesOSCApp:
         else:
             self.controller.telemetry["damage_source_enemy"] = False
 
+    def _mixed_runtime_id(self) -> str:
+        """Only use the runtime generation acknowledged for this exact profile."""
+        remote = getattr(self, "remote_state", {}) or {}
+        npc = self.config.get("npc_mode", {})
+        local_npc = bool(npc.get("enabled", False))
+        if not remote.get("mixed_npc_session"):
+            return ""
+        if local_npc != (remote.get("profile_mode") == "npc"):
+            return ""
+        if local_npc and str(npc.get("enemy_key") or "") != str((remote.get("npc") or {}).get("enemy_key") or ""):
+            return ""
+        if not self.last_avatar_id or remote.get("combat_runtime_avatar_id") != self.last_avatar_id:
+            return ""
+        if remote.get("combat_runtime_session") != self.sam_client_session:
+            return ""
+        return str(remote.get("combat_runtime_id") or "")
+
     def _submit_pvp_attack_attempt(self, result: EventResult) -> bool:
         if self.avatar_compatibility.protocol != 21:
             self._append_activity("COMBAT HOLD", f"PvP attempt not submitted: avatar protocol {self.avatar_compatibility.protocol!r}; Protocol 21 required.")
@@ -1045,7 +1062,12 @@ class StoriesOSCApp:
         npc_cfg = self.config.get("npc_mode", {})
         server_state = getattr(self, "remote_state", {}) or {}
         now = time.monotonic()
-        if (bool(npc_cfg.get("enabled", False)) or
+        mixed = bool(server_state.get("mixed_npc_session"))
+        runtime_id = self._mixed_runtime_id() if mixed else ""
+        if mixed and not runtime_id:
+            self._append_activity("COMBAT HOLD", "Mixed-session attack awaits a confirmed runtime profile.")
+            return True
+        if not mixed and (bool(npc_cfg.get("enabled", False)) or
                 str(server_state.get("profile_mode") or "player").casefold() == "npc"):
             if now - float(getattr(self, "_pvp_npc_hold_logged_at", -1000000.0)) > 5.0:
                 self._append_activity("COMBAT HOLD", "PvP attack ignored: awaiting confirmed Player runtime (NPC Mode active or transitioning).")
@@ -1062,7 +1084,7 @@ class StoriesOSCApp:
             return True
         self._pvp_last_attack_pulse = (tier, now)
         event_id = new_event_id("pvpattempt")
-        self.sam_client.pvp_attack_attempt(tier, event_id)
+        self.sam_client.pvp_attack_attempt(tier, event_id, runtime_id=runtime_id)
         self._append_activity(
             "COMBAT",
             f"{tier.title()} Player attack touched another avatar — resolving source identity as {event_id}.",
@@ -1079,8 +1101,35 @@ class StoriesOSCApp:
         attacker and would be a regression.
         """
         npc_cfg = self.config.get("npc_mode", {})
+        server_state = getattr(self, "remote_state", {}) or {}
+        if server_state.get("mixed_npc_session"):
+            runtime_id = self._mixed_runtime_id()
+            native = str(result.metadata.get("source") or "").strip().casefold() == "direct" and (
+                bool(getattr(self.controller, "prefer_native_protocol21_hits", False))
+                or not bool(result.metadata.get("external_damage_source", False))
+            )
+            self._consume_hit_telemetry()
+            if self.avatar_compatibility.protocol != 21 or not native or not runtime_id or not bool(getattr(self.state, "combat_enabled", False)):
+                self._append_activity("COMBAT HOLD", "Mixed session requires native Protocol 21 Contact, combat enabled and confirmed runtime.")
+                return True
+            tier = str(result.metadata.get("hit_type") or "average").strip().lower()
+            if tier not in {"weak", "average", "strong", "critical"}:
+                tier = "average"
+            event_id = new_event_id("pvpreceipt")
+            self.combat_pending_events[event_id] = {
+                "submitted_at": time.monotonic(), "tier": tier,
+                "metadata": {"source_mode": "mixed_runtime_handshake", "target_linked": True},
+                "payload": {"event_id": event_id, "tier": tier, "runtime_id": runtime_id},
+            }
+            self.sam_client.pvp_hit_receipt(tier, event_id, runtime_id=runtime_id)
+            self._append_activity("COMBAT", f"{tier.title()} mixed-runtime receipt {event_id} submitted.")
+            return True
         if bool(npc_cfg.get("enabled", False)):
             return False
+        if str(server_state.get("profile_mode") or "player").casefold() == "npc":
+            self._consume_hit_telemetry()
+            self._append_activity("COMBAT HOLD", "Contact held during NPC-to-Player transition.")
+            return True
         if not self._combat_endpoint_ready():
             return False
 
@@ -1480,7 +1529,7 @@ class StoriesOSCApp:
             attacker = str(event.data.get("attacker_name") or event.data.get("attacker_character") or "Player")
             target = str(event.data.get("target_name") or event.data.get("target_character") or "target")
             message = str(event.data.get("message") or event.message or "")
-            if applied and damage > 0:
+            if applied:
                 self._append_activity("COMBAT", message or f"{attacker} hit {target} for {damage:,} damage.")
                 self.sam_client.pull()
             elif not applied:

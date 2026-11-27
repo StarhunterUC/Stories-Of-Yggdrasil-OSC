@@ -136,17 +136,19 @@ class SamClient:
         # applying damage twice.
         self._commands.put(("combat_event", dict(payload)))
 
-    def pvp_attack_attempt(self, tier: str, event_id: str) -> None:
+    def pvp_attack_attempt(self, tier: str, event_id: str, *, runtime_id: str = "") -> None:
         self._commands.put(("pvp_attack_attempt", {
             "tier": str(tier or "average"),
             "event_id": str(event_id),
+            "runtime_id": str(runtime_id),
             "_queued_monotonic": time.monotonic(),
         }))
 
-    def pvp_hit_receipt(self, tier: str, event_id: str) -> None:
+    def pvp_hit_receipt(self, tier: str, event_id: str, *, runtime_id: str = "") -> None:
         self._commands.put(("pvp_hit_receipt", {
             "tier": str(tier or "average"),
             "event_id": str(event_id),
+            "runtime_id": str(runtime_id),
             "_queued_monotonic": time.monotonic(),
         }))
 
