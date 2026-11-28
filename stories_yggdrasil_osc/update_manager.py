@@ -407,7 +407,24 @@ function Restore-Update([string]$manifest, [string]$backup) {
             finally { $sha256.Dispose() }
         } finally { $stream.Dispose() }
     }
-    $plan = @(Get-Content -LiteralPath $manifest -Raw | ConvertFrom-Json)
+    # Windows PowerShell 5.1 emits a JSON array as a single pipeline object.
+    # Assign directly: @(... | ConvertFrom-Json) can create a nested array.
+    $plan = Get-Content -LiteralPath $manifest -Raw | ConvertFrom-Json
+    if ($null -eq $plan) { throw "Empty rollback journal: $manifest" }
+    # Validate the entire journal before touching installed files.
+    foreach ($item in $plan) {
+        if ($null -eq $item -or $item.path -isnot [string] -or
+            [string]::IsNullOrWhiteSpace($item.path) -or $item.existed -isnot [bool]) {
+            throw "Invalid rollback journal entry: $manifest"
+        }
+        if ([System.IO.Path]::IsPathRooted($item.path) -or $item.path.Contains(':') -or
+            ($item.path -split '[\\/]') -contains '..') {
+            throw "Unsafe rollback journal path: $($item.path)"
+        }
+        if ($item.existed -and $item.oldHash -notmatch '^[A-Fa-f0-9]{64}$') {
+            throw "Invalid rollback checksum: $($item.path)"
+        }
+    }
     foreach ($item in $plan) {
         $target = Join-Path $install $item.path
         if ($item.existed) {

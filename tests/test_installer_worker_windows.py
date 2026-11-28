@@ -75,6 +75,11 @@ class InstallerWorkerTests(unittest.TestCase):
             self.assertEqual((install / EXE).read_bytes(), b"updated")
             self.assertEqual((install / "user-data.txt").read_bytes(), b"preserve")
             self.assertTrue((backup / "pending.json").is_file())
+            journal = json.loads((backup / "pending.json").read_text(encoding="utf-8-sig"))
+            self.assertIsInstance(journal, list)
+            self.assertEqual(len(journal), 3)
+            self.assertTrue(all(isinstance(item["path"], str) for item in journal))
+
 
             # Exercise the same restore function the parent uses after a failed restart.
             restore = SOURCE.split("function Restore-Update", 1)[1].split("\ntry {\n", 1)[0]
