@@ -744,10 +744,14 @@ class SamClient:
                     self._do_command(command, payload)
                 except Exception as exc:
                     error_data: dict[str, Any] = {}
-                    if command == "combat_event" and str(payload.get("event_id") or "").strip():
+                    if command in {"combat_event", "pvp_attack_attempt", "pvp_hit_receipt",
+                                   "helpful_item_self", "helpful_item_attempt", "helpful_item_receipt"} and str(payload.get("event_id") or "").strip():
                         error_data["event_id"] = str(payload.get("event_id") or "").strip()
+                    event_kind = ("pvp_handshake" if command in {"pvp_attack_attempt", "pvp_hit_receipt"}
+                                  else "helpful_item" if command in {"helpful_item_self", "helpful_item_attempt", "helpful_item_receipt"}
+                                  else command)
                     self._emit(
-                        command,
+                        event_kind,
                         False,
                         str(exc),
                         error_data,

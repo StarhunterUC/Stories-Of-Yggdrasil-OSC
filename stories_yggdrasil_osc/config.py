@@ -99,6 +99,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
     "combat_authority": {
         "enabled": True,
+        "tb19_experimental_paired_contacts": False,
         "source_hint_ttl_seconds": 2.0,
         "incoming_npc_enemy_name": "",
         "incoming_npc_avatar_id": "",

@@ -39,6 +39,7 @@ from .telemetry import coerce_percent, diablos_warning_label, percent_to_avatar_
 from .ui_combat_effects import active_effect_labels, combat_stats_display
 from .update_manager import UpdateEvent, UpdateManager
 from .session_authority import SessionAuthority
+from .paired_ability_contacts import AbilityContactEdges, PREFIXES, decode_contact
 
 THEME = {
     "bg": "#090a0d",
@@ -776,6 +777,7 @@ class StoriesOSCApp:
             self._handle_combat_identity_osc(event)
             return
         if event.address == "/avatar/change":
+            self._paired_ability_edges = AbilityContactEdges()
             self.last_avatar_id = str(event.values[0]) if event.values else "—"
             self.output_cache.clear()
             self.avatar_compatibility.reset(self.last_avatar_id)
@@ -810,6 +812,13 @@ class StoriesOSCApp:
             # classification so a pure external-compatible avatar is not mistaken
             # for a legacy Stories avatar.
             if self.output_cache.get(parameter_name, object()) == parameter_value:
+                return
+
+            # Prototype inputs never enter legacy controller telemetry. Even malformed
+            # or unsupported IDs in the reserved namespace are consumed here.
+            if parameter_name.startswith(PREFIXES):
+                self._handle_paired_ability_parameter(parameter_name, parameter_value,
+                                                     event.received_at_monotonic)
                 return
 
             # Stories-generated gameplay fails closed unless a supported Protocol
@@ -1028,7 +1037,7 @@ class StoriesOSCApp:
                     break
                 if SessionAuthority.from_state(getattr(self, "remote_state", {})).legacy_hold(field, action_id):
                     self.controller.telemetry[field] = 0
-                    self._append_activity("COMBAT HOLD", f"{event_name} #{action_id}: paired authority requires TB19 physical contact routing.")
+                    self._append_activity("COMBAT HOLD", f"{event_name} #{action_id}: legacy gameplay held; physical paired contact required.")
                     break
                 self._schedule_sam_sync(event_name, immediate=True, vrc_trigger=True)
                 break
@@ -1050,6 +1059,42 @@ class StoriesOSCApp:
             consume_alignment()
         else:
             self.controller.telemetry["damage_source_enemy"] = False
+
+    def _handle_paired_ability_parameter(self, name: str, value: Any, now: float) -> None:
+        edges = getattr(self, "_paired_ability_edges", None)
+        if edges is None:
+            edges = self._paired_ability_edges = AbilityContactEdges()
+        state = getattr(self, "remote_state", {}) or {}
+        authority = SessionAuthority.from_state(state)
+        cfg = self.config.get("combat_authority", {})
+        decoded = decode_contact(name)
+        # Explicit developer opt-in until a real feature marker and Unity
+        # authoring migration exist. Existing TB18 beacons are not TB19 proof.
+        runtime = self._mixed_runtime_id() if (
+            cfg.get("enabled", True) is True
+            and cfg.get("tb19_experimental_paired_contacts") is True
+            and authority.paired and authority.mixed
+            and self.avatar_compatibility.supports_isolated_native_hits
+        ) else ""
+        context = (runtime, self.last_avatar_id, self.sam_client_session,
+                   tuple(sorted(authority.allowed))) if runtime else ()
+        if not decoded or not edges.observe(name, value, now, context):
+            return
+        tier, direction = decoded
+        if tier not in authority.allowed:
+            self._append_activity("COMBAT HOLD", f"Paired {tier}: not in current server allowlist.")
+            return
+        # A KO target must still be able to receive Raise/Arise contacts.
+        # Caster checks here are only a local precaution; Sam.py checks every effect.
+        if direction == "attempt" and getattr(self.state, "is_ko", False):
+            self._append_activity("COMBAT HOLD", f"Paired {tier}: caster is KO.")
+            return
+        event_id = new_event_id("abilityattempt" if direction == "attempt" else "abilityreceipt")
+        if direction == "attempt":
+            self.sam_client.pvp_attack_attempt(tier, event_id, runtime_id=runtime)
+        else:
+            self.sam_client.pvp_hit_receipt(tier, event_id, runtime_id=runtime)
+        self._append_activity("COMBAT", f"Paired {tier} {direction} submitted: {event_id}; awaiting server resolution.")
 
     def _mixed_runtime_id(self) -> str:
         state = getattr(self, "remote_state", {}) or {}
@@ -1979,6 +2024,11 @@ class StoriesOSCApp:
         previous_authority = SessionAuthority.from_state(getattr(self, "remote_state", {}))
         self.remote_state = dict(state)
         authority = SessionAuthority.from_state(state)
+        if (authority != previous_authority or state.get("profile_mode") != getattr(self, "_paired_previous_mode", None)):
+            edges = getattr(self, "_paired_ability_edges", None)
+            if edges is not None:
+                edges.reset()
+        self._paired_previous_mode = state.get("profile_mode")
         if (authority.revision, authority.mixed, authority.paired, bool(authority.runtime_id)) != (
                 previous_authority.revision, previous_authority.mixed, previous_authority.paired, bool(previous_authority.runtime_id)):
             self._append_activity("COMBAT", f"Server handshake revision {authority.revision or 'legacy'}; "
