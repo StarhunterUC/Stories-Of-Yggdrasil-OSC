@@ -38,6 +38,7 @@ from .sam_client import SamClient, SamEvent
 from .telemetry import coerce_percent, diablos_warning_label, percent_to_avatar_float
 from .ui_combat_effects import active_effect_labels, combat_stats_display
 from .update_manager import UpdateEvent, UpdateManager
+from .session_authority import SessionAuthority
 
 THEME = {
     "bg": "#090a0d",
@@ -1012,6 +1013,10 @@ class StoriesOSCApp:
                     # legacy generic Item bus for these IDs so the target cannot be
                     # healed twice and the actor inventory cannot be bypassed.
                     break
+                if SessionAuthority.from_state(getattr(self, "remote_state", {})).legacy_hold(field, action_id):
+                    self.controller.telemetry[field] = 0
+                    self._append_activity("COMBAT HOLD", f"{event_name} #{action_id}: paired authority requires TB19 physical contact routing.")
+                    break
                 self._schedule_sam_sync(event_name, immediate=True, vrc_trigger=True)
                 break
 
@@ -1034,6 +1039,9 @@ class StoriesOSCApp:
             self.controller.telemetry["damage_source_enemy"] = False
 
     def _submit_pvp_attack_attempt(self, result: EventResult) -> bool:
+        if SessionAuthority.from_state(getattr(self, "remote_state", {})).mixed:
+            self._append_activity("COMBAT HOLD", "Mixed NPC session requires runtime-bound paired transport; TB19 implementation pending.")
+            return True
         if self.avatar_compatibility.protocol != 21:
             return False
         # A physical contact can emit multiple same-tier local transitions in a
@@ -1076,6 +1084,10 @@ class StoriesOSCApp:
         path here would make current NPC receivers unable to identify the real
         attacker and would be a regression.
         """
+        if SessionAuthority.from_state(getattr(self, "remote_state", {})).mixed:
+            self._consume_hit_telemetry()
+            self._append_activity("COMBAT HOLD", "Mixed NPC session requires runtime-bound paired transport; legacy hit held.")
+            return True
         npc_cfg = self.config.get("npc_mode", {})
         if bool(npc_cfg.get("enabled", False)):
             return False
@@ -1386,6 +1398,9 @@ class StoriesOSCApp:
                         remaining = None
                 statuses[name] = {"active": info is not None, "duration_seconds": remaining}
             payload["statuses"] = statuses
+        payload, held = SessionAuthority.from_state(getattr(self, "remote_state", {})).filter_legacy(payload)
+        if held:
+            self._append_activity("COMBAT HOLD", "Session authority held legacy fields: " + ", ".join(held))
         return payload
 
     def _push_sam_state(self) -> None:
@@ -1908,7 +1923,13 @@ class StoriesOSCApp:
                 self.sam_pending_remote_state = dict(state)
             return
 
+        previous_authority = SessionAuthority.from_state(getattr(self, "remote_state", {}))
         self.remote_state = dict(state)
+        authority = SessionAuthority.from_state(state)
+        if (authority.revision, authority.mixed, authority.paired, bool(authority.runtime_id)) != (
+                previous_authority.revision, previous_authority.mixed, previous_authority.paired, bool(previous_authority.runtime_id)):
+            self._append_activity("COMBAT", f"Server handshake revision {authority.revision or 'legacy'}; "
+                                  f"mixed NPC {'on' if authority.mixed else 'off'}; paired abilities {'on' if authority.paired else 'off'}.")
         self.remote_character = dict(char)
         osc_state = state.get("osc") if isinstance(state.get("osc"), dict) else {}
         for param_key, value_key in (("enemy_mode", "enemy_mode"), ("mist_charge", "mist_charge"), ("mist_max", "mist_max"), ("mist_percent", "mist_percent"), ("diablos_applicable", "diablos_applicable"), ("diablos_percent", "diablos_percent")):
