@@ -4,7 +4,7 @@ on:
     branches: [tb19-desktop-foundation]
   workflow_dispatch:
 permissions:
-  contents: read
+  contents: write
 jobs:
   tests:
     runs-on: windows-latest
@@ -35,3 +35,26 @@ jobs:
             TB19-Desktop-DEV-TEST.zip
             TB19-Desktop-DEV-TEST.zip.sha256
           retention-days: 14
+      - name: Prepare updater-compatible prerelease assets
+        shell: pwsh
+        run: |
+          $version = (Get-Content version.json -Raw | ConvertFrom-Json).version
+          if ($version -ne "0.8.22-prebuild.15") { throw "Unexpected TB19 release version" }
+          $zip = "Stories_Of_Yggdrasil_OSC_Windows_$version.zip"
+          Compress-Archive -Path "tb19-test/Stories Of Yggdrasil OSC" -DestinationPath $zip -Force
+          python -c "from pathlib import Path; from stories_yggdrasil_osc.update_manager import validate_update_archive; validate_update_archive(Path('$zip'), '$version')"
+          if ($LASTEXITCODE -ne 0) { throw "Updater archive validation failed" }
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $zip" | Set-Content "$zip.sha256" -Encoding ascii
+      - name: Publish Test Builds only
+        if: github.ref == 'refs/heads/tb19-desktop-foundation'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "v0.8.22-prebuild.15"
+          $zip = "Stories_Of_Yggdrasil_OSC_Windows_0.8.22-prebuild.15.zip"
+          gh release view $tag 2>$null
+          if ($LASTEXITCODE -eq 0) { throw "Refusing to overwrite existing release $tag" }
+          gh release create $tag $zip "$zip.sha256" --target "${{ github.sha }}" --title "Stories Of Yggdrasil OSC v0.8.22-prebuild.15 — TB19 TEST" --notes-file PATCH_NOTES_v0.8.22-prebuild.15.md --prerelease --latest=false
+          if ($LASTEXITCODE -ne 0) { throw "Test prerelease publish failed" }
