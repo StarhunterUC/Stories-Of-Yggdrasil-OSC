@@ -41,7 +41,7 @@ class AppAbilityRoutingTests(unittest.TestCase):
         }
         self.app.last_avatar_id = "avtr_a"
         self.app.sam_client_session = "session"
-        self.app.avatar_compatibility = NS(supports_isolated_native_hits=True)
+        self.app.avatar_compatibility = NS(supports_isolated_native_hits=True, paired_feature_ready=Mock(return_value=True))
         self.app.state = NS(is_ko=False)
         self.app._mixed_runtime_id = Mock(return_value="a"*32)
         self.app.sam_client = Mock()
@@ -75,4 +75,9 @@ class AppAbilityRoutingTests(unittest.TestCase):
         self.app.sam_client.pvp_attack_attempt.assert_not_called()
         self.app.remote_state.pop("paired_abilities")
         self.pulse(n,3)
+        self.app.sam_client.pvp_attack_attempt.assert_not_called()
+
+    def test_requires_fresh_feature_marker(self):
+        self.app.avatar_compatibility.paired_feature_ready.return_value = False
+        self.pulse("SoY_PairedSpellAttempt_101")
         self.app.sam_client.pvp_attack_attempt.assert_not_called()

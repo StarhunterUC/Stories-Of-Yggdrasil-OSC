@@ -2,10 +2,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Any
+import time
 
 MIN_UNITY_PROTOCOL = 20
 MAX_UNITY_PROTOCOL = 21
-RECOMMENDED_UNITY_TOOL = "0.5.10-TB18.2"
+RECOMMENDED_UNITY_TOOL = "0.5.11-TB18.2"
+TB19_FEATURE_PARAMETER = "SoY_TB19PairedBeacon"
 
 PARAM_PREFIX = "SoY_"
 MARKER_FIELDS = {
@@ -78,12 +80,40 @@ class UnityAvatarCompatibility:
     values: dict[str, Any] = field(default_factory=dict)
     saw_protected_input: bool = False
     _logged_blocks: set[str] = field(default_factory=set)
+    _paired_beacon: int = 0
+    _paired_beacon_at: float = -1.0
+    _paired_beacon_alternated: bool = False
 
     def reset(self, avatar_id: str = "") -> None:
         self.avatar_id = str(avatar_id or "")
         self.values.clear()
         self.saw_protected_input = False
         self._logged_blocks.clear()
+        self.reset_paired_feature()
+
+    def reset_paired_feature(self) -> None:
+        self._paired_beacon = 0
+        self._paired_beacon_at = -1.0
+        self._paired_beacon_alternated = False
+
+    def observe_paired_feature(self, value: Any, now: float) -> None:
+        if type(value) not in (int, float) or value not in (191, 192):
+            self.reset_paired_feature()
+            return
+        if not self.supports_isolated_native_hits:
+            self.reset_paired_feature()
+            return
+        if self._paired_beacon_at < 0 or not 0 <= now - self._paired_beacon_at <= 6:
+            self.reset_paired_feature()
+        if value != self._paired_beacon:
+            self._paired_beacon_alternated = self._paired_beacon != 0
+            self._paired_beacon = int(value)
+            self._paired_beacon_at = now
+
+    def paired_feature_ready(self, now: float | None = None) -> bool:
+        now = time.monotonic() if now is None else now
+        return bool(self.supports_isolated_native_hits and self._paired_beacon_alternated
+                    and 0 <= now - self._paired_beacon_at <= 6)
 
     @staticmethod
     def is_marker_parameter(name: str) -> bool:
@@ -114,6 +144,10 @@ class UnityAvatarCompatibility:
         # Periodic local beacons recover compatibility even when Desktop starts
         # after VRChat emitted the static marker fields. Protocol 20/TB17 uses
         # 117/118; Protocol 21/TB18 uses 121/122.
+        if field_name == "schema_valid" and not self.values[field_name]:
+            self.reset_paired_feature()
+        if field_name == "beacon" and self.values[field_name] == 0:
+            self.reset_paired_feature()
         if field_name == "beacon" and self.values[field_name] in {117, 118, 121, 122}:
             protocol21 = self.values[field_name] in {121, 122}
             # A beacon is a fallback marker, not authoritative revision
@@ -125,6 +159,10 @@ class UnityAvatarCompatibility:
                 if protocol21 and _as_int(self.values.get("tb", 0)) == 18
                 and _as_int(self.values.get("protocol", 0)) == 21 else 0
             )
+            # Preserve explicitly observed TB18+ version/build when the beacon
+            # belongs to the same protocol; fallback remains v0.5.10 when unknown.
+            explicit = self.core_marker_complete and self.protocol == (21 if protocol21 else 20)
+            prior_version = {k: self.values[k] for k in ("major", "minor", "patch", "tb", "tb_revision")} if explicit else {}
             self.values.update(
                 {
                     "present": True,
@@ -137,6 +175,7 @@ class UnityAvatarCompatibility:
                     "schema_valid": True,
                 }
             )
+            self.values.update(prior_version)
             self._logged_blocks.clear()
         return True
 
@@ -286,4 +325,5 @@ class UnityAvatarCompatibility:
             f"Unity marker beacon: {self.values.get('beacon', 'unknown')}",
             f"Unity schema: {'valid' if self.schema_valid is True else 'invalid' if self.schema_valid is False else 'unknown'}",
             f"Unity compatibility: {status_labels.get(self.status, self.status)}",
+            f"TB19 paired contact feature: {'observed' if self.paired_feature_ready() else 'not verified'}",
         ]

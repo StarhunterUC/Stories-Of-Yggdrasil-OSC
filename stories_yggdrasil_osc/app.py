@@ -15,7 +15,7 @@ from typing import Any
 from PIL import Image, ImageTk
 
 from . import OSC_API_MINIMUM, OSC_API_RECOMMENDED, __version__
-from .avatar_compatibility import UnityAvatarCompatibility
+from .avatar_compatibility import UnityAvatarCompatibility, TB19_FEATURE_PARAMETER
 from .combat import CombatState
 from .combat_authority import (
     CombatCatalog,
@@ -793,6 +793,10 @@ class StoriesOSCApp:
             parameter_name = event.address[len("/avatar/parameters/"):]
             parameter_value = event.values[0] if event.values else None
 
+            if parameter_name == TB19_FEATURE_PARAMETER:
+                self.avatar_compatibility.observe_paired_feature(parameter_value, event.received_at_monotonic)
+                return
+
             # TB17/20 and TB18/21 publish an explicit local compatibility marker.
             # Do not process marker traffic as gameplay. Never infer a valid schema
             # from ordinary SoY contacts, which could bypass attribution rules.
@@ -1075,6 +1079,7 @@ class StoriesOSCApp:
             and cfg.get("tb19_experimental_paired_contacts") is True
             and authority.paired and authority.mixed
             and self.avatar_compatibility.supports_isolated_native_hits
+            and self.avatar_compatibility.paired_feature_ready(now)
         ) else ""
         context = (runtime, self.last_avatar_id, self.sam_client_session,
                    tuple(sorted(authority.allowed))) if runtime else ()
