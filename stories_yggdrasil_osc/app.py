@@ -1352,6 +1352,7 @@ class StoriesOSCApp:
         self.sam_client.reconfigure(cfg)
         self.remote_character = {}
         self.remote_state = {}
+        self._paired_result_notices = {}
         self.link_info = {}
         self.sam_api_version = ""
         self.sam_status_label.configure(text="Not paired", foreground=THEME["muted"])
@@ -1505,17 +1506,63 @@ class StoriesOSCApp:
         self.sam_sync_inflight = True
         self.sam_client.sync(self._build_sam_sync_payload())
 
+    def _handle_paired_result(self, event: SamEvent) -> None:
+        data = event.data if isinstance(event.data, dict) else {}
+        event_id = str(data.get("event_id") or "")
+        canonical = str(data.get("canonical_event_id") or event_id)
+        key = (event.kind, event.source, canonical)
+        cache = getattr(self, "_paired_result_notices", None)
+        if cache is None:
+            cache = self._paired_result_notices = {}
+        now = time.monotonic()
+        for old, (_, stamp) in list(cache.items()):
+            if now - stamp > 90:
+                cache.pop(old, None)
+        pending = event.ok and data.get("pending") is True
+        unknown = data.get("resolution_uncertain") is True
+        reason = str(data.get("reason_code") or "")
+        notice = ("pending", reason) if pending else ("terminal", "")
+        prior = cache.get(key) if canonical else None
+        if not pending:
+            getattr(self, "combat_pending_events", {}).pop(event_id, None)
+        if prior and (prior[0] == notice or prior[0][0] == "terminal"):
+            return
+        if canonical:
+            if len(cache) >= 256 and key not in cache:
+                cache.pop(min(cache, key=lambda k: cache[k][1]), None)
+            cache[key] = (notice, now)
+        item = event.kind == "helpful_item"
+        message = str(data.get("message") or event.message or "Contact result received.")
+        if pending:
+            self._append_activity("ITEM INFO" if item else "COMBAT", "Pending — " + message)
+            return
+        if unknown:
+            self._append_activity("ITEM ERROR" if item else "COMBAT HOLD", "Unconfirmed — " + message)
+        elif not event.ok:
+            self._append_activity("ITEM ERROR" if item else "COMBAT HOLD", message)
+        elif reason == "expired":
+            self._append_activity("ITEM INFO" if item else "COMBAT HOLD", "Expired — " + message)
+        else:
+            applied = data.get("applied") is True
+            self._append_activity(("ITEM" if applied else "ITEM INFO") if item else
+                                  ("COMBAT" if applied or data.get("ability_name") else "COMBAT HOLD"), message)
+        if item and not unknown:
+            code = data.get("result_code")
+            if type(code) is not int or not 1 <= code <= 6:
+                code = 6 if reason == "expired" else 5 if not event.ok or data.get("applied") is False else 0
+            if code:
+                self._pulse_helpful_item_result(
+                    "helpful_item_receive_result" if event.source == "helpful_item_receipt"
+                    else "helpful_item_use_result", code)
+        # A resolved no-effect ability can still have charged MP or recast.
+        # Pull authoritative state, never infer a local HP/MP mutation.
+        self.sam_client.pull()
+
     def _handle_sam_event(self, event: SamEvent) -> None:
+        if event.kind in {"pvp_handshake", "helpful_item"}:
+            self._handle_paired_result(event)
+            return
         if not event.ok:
-            if event.kind == "pvp_handshake":
-                self._append_activity("COMBAT HOLD", event.message)
-                self.sam_status_label.configure(text=f"PvP identity hold: {event.message}", foreground=THEME["yellow"])
-                return
-            if event.kind == "helpful_item":
-                self._append_activity("ITEM ERROR", event.message)
-                self._pulse_helpful_item_result("helpful_item_use_result", 6)
-                self.sam_status_label.configure(text=f"Helpful-item error: {event.message}", foreground=THEME["yellow"])
-                return
             if event.kind == "combat_event":
                 event_id = str(event.data.get("event_id") or "").strip() if isinstance(event.data, dict) else ""
                 if event_id:
@@ -1567,41 +1614,6 @@ class StoriesOSCApp:
             return
         if event.kind == "combat_event":
             self._handle_combat_event_result(event.data)
-            return
-        if event.kind == "pvp_handshake":
-            pending = bool(event.data.get("pending", False))
-            applied = bool(event.data.get("applied", False))
-            if pending:
-                return
-            damage = int(event.data.get("damage", 0) or 0)
-            attacker = str(event.data.get("attacker_name") or event.data.get("attacker_character") or "Player")
-            target = str(event.data.get("target_name") or event.data.get("target_character") or "target")
-            message = str(event.data.get("message") or event.message or "")
-            if applied:
-                self._append_activity("COMBAT", message or (f"{attacker} hit {target} for {damage:,} damage." if damage > 0 else "Paired Contact resolved."))
-                self.sam_client.pull()
-            elif event.data.get("resolution_uncertain") is True:
-                self._append_activity("COMBAT HOLD", message or "Resolution uncertain; refresh before retry.")
-                self.sam_client.pull()
-            elif not applied:
-                self._append_activity("COMBAT HOLD", message or "PvP Contact could not be attributed safely.")
-            return
-        if event.kind == "helpful_item":
-            result_code = int(event.data.get("result_code", 0) or 0)
-            item_name = str(event.data.get("item_name") or "")
-            applied = bool(event.data.get("applied", False))
-            pending = bool(event.data.get("pending", False))
-            if event.source == "helpful_item_receipt":
-                if result_code > 0:
-                    self._pulse_helpful_item_result("helpful_item_receive_result", result_code)
-            elif result_code > 0:
-                self._pulse_helpful_item_result("helpful_item_use_result", result_code)
-            if not pending:
-                self._append_activity(
-                    "ITEM" if applied else "ITEM INFO",
-                    str(event.data.get("message") or event.message or (item_name + " processed.")),
-                )
-                self.sam_client.pull()
             return
         if event.kind == "npc_catalog":
             rows = event.data.get("enemies") if isinstance(event.data.get("enemies"), list) else []

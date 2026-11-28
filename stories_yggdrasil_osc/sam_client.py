@@ -13,6 +13,9 @@ from typing import Any
 
 from .tls_runtime import get_ssl_context, tls_diagnostics
 from .npc_runtime import restored_state_matches
+from .paired_results import (PAIR_ROUTES, SELF_ROUTE, MAX_PENDING, LOOKUP_LIMIT,
+                             LOOKUP_INTERVAL, PendingContact, result_data, uncertain,
+                             is_terminal, definite_rejection)
 from .winhttp_transport import (
     WinHttpRequestError,
     available as winhttp_available,
@@ -61,6 +64,8 @@ class SamClient:
         self._sync_retry_at = 0.0
         self._last_success_monotonic = 0.0
         self._last_heartbeat_emit_at = 0.0
+        self._paired_status_supported = False
+        self._paired_pending: dict[str, PendingContact] = {}
 
     def reconfigure(self, config: dict[str, Any]) -> None:
         with self._lock:
@@ -71,6 +76,7 @@ class SamClient:
             self._config = dict(config)
             self._next_poll_at = 0.0
             if old_token != new_token or old_base != new_base:
+                self._paired_status_supported = False
                 self._last_revision = -1
                 self._last_combat_enabled = False
                 self._consecutive_poll_failures = 0
@@ -241,8 +247,9 @@ class SamClient:
         payload: dict[str, Any] | None = None,
         use_auth: bool = False,
         timeout: float = 6.0,
+        config_override: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        config = self._snapshot_config()
+        config = self._snapshot_config() if config_override is None else dict(config_override)
         headers = {"Accept": "application/json"}
         data = None
         if payload is not None:
@@ -368,6 +375,11 @@ class SamClient:
         state = result.get("state") if isinstance(result.get("state"), dict) else {}
         if not state:
             return
+        release = state.get("osc_release")
+        self._paired_status_supported = bool(
+            isinstance(release, dict) and release.get("protocol") == 21
+            and release.get("event_status_lookup") is True
+        )
         revision = int(state.get("revision", result.get("revision", 0)) or 0)
         if revision != self._last_revision:
             self._last_state_changed_at = time.monotonic()
@@ -401,6 +413,106 @@ class SamClient:
             },
             source="poll",
         )
+
+    def _contact_context(self, config):
+        return (self._base_url(config), str(config.get("token") or "").strip(),
+                bool(config.get("enabled", False)))
+
+    def _emit_contact(self, command, event_id, result, *, ok=True):
+        kind = "helpful_item" if command.startswith("helpful_item_") else "pvp_handshake"
+        data = result_data(result, event_id)
+        # Status route returns the original store result, not the helpful-item
+        # HTTP wrapper. Only assign expiry code on confirmed server expiry.
+        if kind == "helpful_item" and data.get("reason_code") == "expired":
+            data.setdefault("result_code", 6)
+        self._emit(kind, ok, str(data.get("message") or "Contact result received."),
+                   data, source=command)
+
+    def _send_paired_contact(self, command, payload):
+        config = self._snapshot_config()
+        context = self._contact_context(config)
+        event_id = str(payload.get("event_id") or "")
+        started = time.monotonic()
+        can_lookup = command in PAIR_ROUTES and self._paired_status_supported and bool(event_id)
+        path = PAIR_ROUTES.get(command, "/helpful-item/self")
+        try:
+            result = self._request("POST", path, payload=payload, use_auth=True,
+                                   timeout=5.0, config_override=config)
+        except Exception as error:
+            if definite_rejection(error):
+                result = {"ok":False, "pending":False, "applied":False,
+                          "reason_code":"request_rejected", "message":str(error)}
+                if self._contact_context(self._snapshot_config()) == context:
+                    self._emit_contact(command, event_id, result, ok=False)
+                return
+            if not can_lookup:
+                result = uncertain(event_id, "Contact response not confirmed; refresh state before retrying.")
+            else:
+                result = {"ok":True, "pending":True, "applied":None,
+                          "reason_code":"response_unconfirmed",
+                          "message":"Contact response unconfirmed; checking original event ID (no resubmission)."}
+        if self._contact_context(self._snapshot_config()) != context:
+            return
+        if is_terminal(result):
+            self._emit_contact(command, event_id, result)
+            return
+        if can_lookup:
+            if len(self._paired_pending) >= MAX_PENDING and event_id not in self._paired_pending:
+                oldest = min(self._paired_pending.values(), key=lambda item: item.started)
+                self._paired_pending.pop(oldest.event_id, None)
+                if oldest.context == context:
+                    self._emit_contact(oldest.command, oldest.event_id,
+                        uncertain(oldest.event_id, "Contact tracking capacity reached; refresh state before retrying."))
+            self._paired_pending[event_id] = PendingContact(
+                event_id, command, started, time.monotonic() + LOOKUP_INTERVAL, context,
+                str(result.get("reason_code") or ""))
+            self._emit_contact(command, event_id, {**result, "pending":True})
+        elif result.get("pending") is True:
+            self._emit_contact(command, event_id, result)
+        else:
+            self._emit_contact(command, event_id,
+                uncertain(event_id, "Contact response incomplete; refresh state before retrying."))
+
+    def _poll_paired_contact(self, now=None):
+        """At most one due GET per worker iteration. No request replay."""
+        now = time.monotonic() if now is None else now
+        config = self._snapshot_config()
+        context = self._contact_context(config)
+        for item in list(self._paired_pending.values()):
+            if item.context != context:
+                self._paired_pending.pop(item.event_id, None)
+            elif now - item.started >= LOOKUP_LIMIT:
+                self._paired_pending.pop(item.event_id, None)
+                self._emit_contact(item.command, item.event_id,
+                    uncertain(item.event_id, "Contact result could not be confirmed within the lookup window; refresh state and contact a DM before retrying."))
+        due = [item for item in self._paired_pending.values() if item.due <= now]
+        if not due or not context[1] or not context[2]:
+            return
+        item = min(due, key=lambda entry: entry.due)
+        item.due = now + LOOKUP_INTERVAL
+        path = "/pvp/status?" + urllib.parse.urlencode({"event_id":item.event_id})
+        try:
+            result = self._request("GET", path, use_auth=True, timeout=2.0,
+                                   config_override=config)
+        except Exception:
+            # 404 (including a restarted VPS), timeout and auth failures do not
+            # prove no mutation occurred. Keep bounded read-only tracking.
+            item.due = now + 2.0
+            return
+        if self._contact_context(self._snapshot_config()) != context:
+            self._paired_pending.pop(item.event_id, None)
+            return
+        if result.get("event_id") != item.event_id:
+            item.due = now + 2.0
+            return
+        if is_terminal(result):
+            self._paired_pending.pop(item.event_id, None)
+            self._emit_contact(item.command, item.event_id, result)
+        elif result.get("pending") is True:
+            reason = str(result.get("reason_code") or "")
+            if reason != item.last_reason:
+                item.last_reason = reason
+                self._emit_contact(item.command, item.event_id, result)
 
     def _do_command(self, command: str, payload: dict[str, Any]) -> None:
         if command == "pair":
@@ -557,81 +669,8 @@ class SamClient:
                 result,
                 source="combat_event",
             )
-        elif command == "pvp_attack_attempt":
-            result = self._request(
-                "POST",
-                "/pvp/attempt",
-                payload=payload,
-                use_auth=True,
-                timeout=5.0,
-            )
-            self._emit(
-                "pvp_handshake",
-                True,
-                str(result.get("message") or "PvP attack attempt registered."),
-                result,
-                source="pvp_attack_attempt",
-            )
-        elif command == "pvp_hit_receipt":
-            result = self._request(
-                "POST",
-                "/pvp/receipt",
-                payload=payload,
-                use_auth=True,
-                timeout=5.0,
-            )
-            self._emit(
-                "pvp_handshake",
-                True,
-                str(result.get("message") or "PvP hit receipt processed."),
-                result,
-                source="pvp_hit_receipt",
-            )
-        elif command == "helpful_item_self":
-            result = self._request(
-                "POST",
-                "/helpful-item/self",
-                payload=payload,
-                use_auth=True,
-                timeout=5.0,
-            )
-            self._emit(
-                "helpful_item",
-                True,
-                str(result.get("message") or "Helpful item self-use processed."),
-                result,
-                source="helpful_item_self",
-            )
-        elif command == "helpful_item_attempt":
-            result = self._request(
-                "POST",
-                "/helpful-item/attempt",
-                payload=payload,
-                use_auth=True,
-                timeout=5.0,
-            )
-            self._emit(
-                "helpful_item",
-                True,
-                str(result.get("message") or "Helpful item attempt registered."),
-                result,
-                source="helpful_item_attempt",
-            )
-        elif command == "helpful_item_receipt":
-            result = self._request(
-                "POST",
-                "/helpful-item/receipt",
-                payload=payload,
-                use_auth=True,
-                timeout=5.0,
-            )
-            self._emit(
-                "helpful_item",
-                True,
-                str(result.get("message") or "Helpful item receipt processed."),
-                result,
-                source="helpful_item_receipt",
-            )
+        elif command in PAIR_ROUTES or command == SELF_ROUTE:
+            self._send_paired_contact(command, payload)
         elif command == "npc_restore_hp":
             result = self._request("POST", "/sync", payload=payload, use_auth=True)
             self._remember_state_response(result)
@@ -758,6 +797,9 @@ class SamClient:
                         source=command,
                     )
 
+            # Prioritize new contact commands over status lookups.
+            if self._commands.empty():
+                self._poll_paired_contact()
             config = self._snapshot_config()
             now = time.monotonic()
             token = str(config.get("token") or "").strip()
