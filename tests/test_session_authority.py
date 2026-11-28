@@ -35,3 +35,21 @@ class SessionAuthorityTests(unittest.TestCase):
         s = SessionAuthority.from_state({"osc_release":self.state["osc_release"]})
         self.assertFalse(s.mixed)
         self.assertFalse(s.paired)
+
+    def test_runtime_requires_exact_avatar_session_and_mode(self):
+        state = {**self.state, "combat_runtime_session":"session", "combat_runtime_avatar_id":"avtr_a",
+                 "profile_mode":"player", "combat_enabled":True}
+        s = SessionAuthority.from_state(state)
+        def get(**kwargs):
+            return s.runtime_for(state, **({"client_session":"session","avatar_id":"avtr_a","npc_cfg":{}} | kwargs))
+        self.assertEqual(get(), "a"*32)
+        self.assertEqual(get(client_session="old"), "")
+        self.assertEqual(get(avatar_id="avtr_b"), "")
+        self.assertEqual(get(npc_cfg={"enabled":True,"enemy_key":"wolf"}), "")
+        state["profile_mode"] = "npc"
+        state["npc"] = {"enemy_key":"wolf"}
+        self.assertEqual(get(), "")
+        self.assertEqual(get(npc_cfg={"enabled":True,"enemy_key":"other"}), "")
+        self.assertEqual(get(npc_cfg={"enabled":True,"enemy_key":"wolf"}), "a"*32)
+        state["combat_enabled"] = False
+        self.assertEqual(get(npc_cfg={"enabled":True,"enemy_key":"wolf"}), "")

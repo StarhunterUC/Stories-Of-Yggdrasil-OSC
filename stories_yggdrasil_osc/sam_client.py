@@ -136,35 +136,50 @@ class SamClient:
         # applying damage twice.
         self._commands.put(("combat_event", dict(payload)))
 
-    def pvp_attack_attempt(self, tier: str, event_id: str) -> None:
-        self._commands.put(("pvp_attack_attempt", {
+    def pvp_attack_attempt(self, tier: str, event_id: str, *, runtime_id: str = "") -> None:
+        payload = {
             "tier": str(tier or "average"),
             "event_id": str(event_id),
-        }))
+        }
+        if runtime_id:
+            payload["runtime_id"] = str(runtime_id)
+        self._commands.put(("pvp_attack_attempt", payload))
 
-    def pvp_hit_receipt(self, tier: str, event_id: str) -> None:
-        self._commands.put(("pvp_hit_receipt", {
+    def pvp_hit_receipt(self, tier: str, event_id: str, *, runtime_id: str = "") -> None:
+        payload = {
             "tier": str(tier or "average"),
             "event_id": str(event_id),
-        }))
+        }
+        if runtime_id:
+            payload["runtime_id"] = str(runtime_id)
+        self._commands.put(("pvp_hit_receipt", payload))
 
-    def helpful_item_self_use(self, item_id: int, event_id: str) -> None:
-        self._commands.put(("helpful_item_self", {
+    def helpful_item_self_use(self, item_id: int, event_id: str, *, runtime_id: str = "") -> None:
+        payload = {
             "item_id": int(item_id),
             "event_id": str(event_id),
-        }))
+        }
+        if runtime_id:
+            payload["runtime_id"] = str(runtime_id)
+        self._commands.put(("helpful_item_self", payload))
 
-    def helpful_item_attempt(self, item_id: int, event_id: str) -> None:
-        self._commands.put(("helpful_item_attempt", {
+    def helpful_item_attempt(self, item_id: int, event_id: str, *, runtime_id: str = "") -> None:
+        payload = {
             "item_id": int(item_id),
             "event_id": str(event_id),
-        }))
+        }
+        if runtime_id:
+            payload["runtime_id"] = str(runtime_id)
+        self._commands.put(("helpful_item_attempt", payload))
 
-    def helpful_item_receipt(self, item_id: int, event_id: str) -> None:
-        self._commands.put(("helpful_item_receipt", {
+    def helpful_item_receipt(self, item_id: int, event_id: str, *, runtime_id: str = "") -> None:
+        payload = {
             "item_id": int(item_id),
             "event_id": str(event_id),
-        }))
+        }
+        if runtime_id:
+            payload["runtime_id"] = str(runtime_id)
+        self._commands.put(("helpful_item_receipt", payload))
 
     def restore_npc_hp(self, payload: dict[str, Any]) -> None:
         self._commands.put(("npc_restore_hp", dict(payload)))

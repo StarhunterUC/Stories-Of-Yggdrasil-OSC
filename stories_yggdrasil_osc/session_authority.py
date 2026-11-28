@@ -3,6 +3,8 @@ from dataclasses import dataclass
 import re
 from typing import Any
 
+from .npc_runtime import confirmed_npc
+
 
 @dataclass(frozen=True)
 class SessionAuthority:
@@ -43,6 +45,24 @@ class SessionAuthority:
     @property
     def mixed_transport_ready(self) -> bool:
         return self.revision >= 11 and self.mixed and bool(self.runtime_id)
+
+    def runtime_for(self, state: dict, *, client_session: str, avatar_id: str,
+                    npc_cfg: dict) -> str:
+        """Only the server-acknowledged generation for this local avatar/profile."""
+        if not self.mixed_transport_ready or not client_session or not avatar_id:
+            return ""
+        if avatar_id in {"—", "Build & Test / local"}:
+            return ""
+        if state.get("combat_runtime_session") != client_session or state.get("combat_runtime_avatar_id") != avatar_id:
+            return ""
+        if state.get("combat_enabled") is not True:
+            return ""
+        if npc_cfg.get("enabled") is True:
+            if not confirmed_npc(state, npc_cfg):
+                return ""
+        elif state.get("profile_mode") != "player":
+            return ""
+        return self.runtime_id
 
     def legacy_hold(self, field: str, action_id: Any) -> bool:
         if not self.paired:

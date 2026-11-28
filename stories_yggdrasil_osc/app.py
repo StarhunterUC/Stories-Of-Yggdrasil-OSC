@@ -902,17 +902,24 @@ class StoriesOSCApp:
             self._pulse_helpful_item_result("helpful_item_use_result", 3)
             return True
 
+        authority = SessionAuthority.from_state(getattr(self, "remote_state", {}))
+        runtime = self._mixed_runtime_id() if authority.mixed else ""
+        if authority.mixed and (not runtime or not authority.paired or item_id not in authority.helpful):
+            self._append_activity("ITEM HOLD", "Mixed combat helpful item requires current runtime and paired session allowlist.")
+            self._pulse_helpful_item_result("helpful_item_use_result", 5)
+            return True
+        kwargs = {"runtime_id": runtime} if runtime else {}
         scope = str(result.metadata.get("scope") or "").strip().lower()
         event_id = new_event_id("helpitem")
         if scope == "self":
-            self.sam_client.helpful_item_self_use(item_id, event_id)
+            self.sam_client.helpful_item_self_use(item_id, event_id, **kwargs)
             self._append_activity(
                 "ITEM",
                 f"Submitted self-use of {helpful_item_name(item_id) or ('item ' + str(item_id))} as {event_id}.",
             )
             return True
         if scope == "other":
-            self.sam_client.helpful_item_attempt(item_id, event_id)
+            self.sam_client.helpful_item_attempt(item_id, event_id, **kwargs)
             self._append_activity(
                 "ITEM",
                 f"Registered physical {helpful_item_name(item_id) or ('item ' + str(item_id))} attempt on another Head as {event_id}.",
@@ -926,8 +933,14 @@ class StoriesOSCApp:
             return False
         if self.avatar_compatibility.protocol != 21:
             return True
+        authority = SessionAuthority.from_state(getattr(self, "remote_state", {}))
+        runtime = self._mixed_runtime_id() if authority.mixed else ""
+        if authority.mixed and (not runtime or not authority.paired or item_id not in authority.helpful):
+            self._append_activity("ITEM HOLD", "Mixed combat helpful item receipt requires current runtime and paired session allowlist.")
+            return True
         event_id = new_event_id("helpitemrecv")
-        self.sam_client.helpful_item_receipt(item_id, event_id)
+        kwargs = {"runtime_id": runtime} if runtime else {}
+        self.sam_client.helpful_item_receipt(item_id, event_id, **kwargs)
         self._append_activity(
             "ITEM",
             f"Reported incoming {helpful_item_name(item_id) or ('item ' + str(item_id))} Head contact as {event_id}.",
@@ -1038,10 +1051,49 @@ class StoriesOSCApp:
         else:
             self.controller.telemetry["damage_source_enemy"] = False
 
+    def _mixed_runtime_id(self) -> str:
+        state = getattr(self, "remote_state", {}) or {}
+        authority = SessionAuthority.from_state(state)
+        cfg = self.config.get("sam", {})
+        marker = self.avatar_compatibility
+        if (not cfg.get("enabled") or not str(cfg.get("token") or "").strip()
+                or not getattr(self.state, "combat_enabled", False)
+                or marker.protocol != 21 or not marker.supports_isolated_native_hits
+                or getattr(self, "sam_connection_state", "") == "reconnecting"):
+            return ""
+        return authority.runtime_for(
+            state, client_session=getattr(self, "sam_client_session", ""),
+            avatar_id=getattr(self, "last_avatar_id", ""),
+            npc_cfg=self.config.get("npc_mode", {}),
+        )
+
+    def _submit_mixed_melee(self, result: EventResult, *, receipt: bool) -> bool:
+        if receipt:
+            self._consume_hit_telemetry()
+        runtime = self._mixed_runtime_id()
+        tier = str(result.metadata.get("hit_type" if receipt else "tier") or "").strip().lower()
+        expected_source = "direct" if receipt else "local_attack_volume"
+        if (not runtime or tier not in {"weak", "average", "strong", "critical"}
+                or result.metadata.get("source") != expected_source):
+            self._append_activity("COMBAT HOLD", "Mixed combat: awaiting current runtime / isolated canonical Contact; no legacy fallback.")
+            return True
+        if not receipt:
+            now = time.monotonic()
+            last = getattr(self, "_mixed_last_attack_pulse", None)
+            if isinstance(last, tuple) and last[:2] == (runtime, tier) and 0 <= now - last[2] < 0.85:
+                return True
+            self._mixed_last_attack_pulse = (runtime, tier, now)
+        event_id = new_event_id("pvpreceipt" if receipt else "pvpattempt")
+        if receipt:
+            self.sam_client.pvp_hit_receipt(tier, event_id, runtime_id=runtime)
+        else:
+            self.sam_client.pvp_attack_attempt(tier, event_id, runtime_id=runtime)
+        self._append_activity("COMBAT", f"Mixed combat {tier} {'receipt' if receipt else 'attempt'} submitted: {event_id}.")
+        return True
+
     def _submit_pvp_attack_attempt(self, result: EventResult) -> bool:
         if SessionAuthority.from_state(getattr(self, "remote_state", {})).mixed:
-            self._append_activity("COMBAT HOLD", "Mixed NPC session requires runtime-bound paired transport; TB19 implementation pending.")
-            return True
+            return self._submit_mixed_melee(result, receipt=False)
         if self.avatar_compatibility.protocol != 21:
             return False
         # A physical contact can emit multiple same-tier local transitions in a
@@ -1085,9 +1137,7 @@ class StoriesOSCApp:
         attacker and would be a regression.
         """
         if SessionAuthority.from_state(getattr(self, "remote_state", {})).mixed:
-            self._consume_hit_telemetry()
-            self._append_activity("COMBAT HOLD", "Mixed NPC session requires runtime-bound paired transport; legacy hit held.")
-            return True
+            return self._submit_mixed_melee(result, receipt=True)
         npc_cfg = self.config.get("npc_mode", {})
         if bool(npc_cfg.get("enabled", False)):
             return False
@@ -1482,8 +1532,11 @@ class StoriesOSCApp:
             attacker = str(event.data.get("attacker_name") or event.data.get("attacker_character") or "Player")
             target = str(event.data.get("target_name") or event.data.get("target_character") or "target")
             message = str(event.data.get("message") or event.message or "")
-            if applied and damage > 0:
-                self._append_activity("COMBAT", message or f"{attacker} hit {target} for {damage:,} damage.")
+            if applied:
+                self._append_activity("COMBAT", message or (f"{attacker} hit {target} for {damage:,} damage." if damage > 0 else "Paired Contact resolved."))
+                self.sam_client.pull()
+            elif event.data.get("resolution_uncertain") is True:
+                self._append_activity("COMBAT HOLD", message or "Resolution uncertain; refresh before retry.")
                 self.sam_client.pull()
             elif not applied:
                 self._append_activity("COMBAT HOLD", message or "PvP Contact could not be attributed safely.")
