@@ -826,7 +826,14 @@ finally {
         } catch {}
         foreach ($old in @(Get-ChildItem -LiteralPath $env:TEMP -Directory -Filter "StoriesOSC_Staging_*" -ErrorAction SilentlyContinue)) {
             if ($legacyWorkerActive) { break }
-            if ($old.Name -match '^StoriesOSC_Staging_(?:[0-9]+|[a-fA-F0-9]{32}) { try { $installerLock.ReleaseMutex() } catch {} }
+            if ($old.Name -match '^StoriesOSC_Staging_(?:[0-9]+|[a-fA-F0-9]{32})$' -and
+                $old.LastWriteTimeUtc -lt [DateTime]::UtcNow.AddDays(-7) -and
+                !($old.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+                try { Remove-Item -LiteralPath $old.FullName -Recurse -Force -ErrorAction Stop } catch {}
+            }
+        }
+    }
+    if ($lockAcquired) { try { $installerLock.ReleaseMutex() } catch {} }
     if ($installerLock) { $installerLock.Dispose() }
     if (!$form.IsDisposed) { $form.Close() }
 }
@@ -858,60 +865,6 @@ finally {
         finally:
             if temp_dir is not None and not handed_off:
                 shutil.rmtree(temp_dir, ignore_errors=True)
-            self._set_busy(False)
-
-    @staticmethod
-    def launch_installer(script_path: str) -> None:
-        if os.name != "nt":
-            raise RuntimeError("Automatic installation is currently supported on Windows only.")
-        subprocess.Popen(
-            [
-                "powershell.exe",
-                "-NoProfile",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-WindowStyle",
-                "Hidden",
-                "-File",
-                script_path,
-            ],
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
- -and
-                $old.LastWriteTimeUtc -lt [DateTime]::UtcNow.AddDays(-7) -and
-                !($old.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
-                try { Remove-Item -LiteralPath $old.FullName -Recurse -Force -ErrorAction Stop } catch {}
-            }
-        }
-    }
-    if ($lockAcquired) { try { $installerLock.ReleaseMutex() } catch {} }
-    if ($installerLock) { $installerLock.Dispose() }
-    if (!$form.IsDisposed) { $form.Close() }
-}
-'''
-            script = (
-                script.replace("__PID__", str(os.getpid()))
-                .replace("__ARCHIVE__", ps_quote(archive))
-                .replace("__INSTALL__", ps_quote(install_dir))
-                .replace("__VERSION__", expected_version.replace("'", "''"))
-                .replace("__LOG__", ps_quote(log_path))
-                .replace("__RESULT__", ps_quote(result_path))
-            )
-            ps1.write_text(script, encoding="utf-8-sig")
-            self._progress(100, "Update downloaded and ready to install.", "ready")
-            self._emit(
-                "update_ready",
-                True,
-                "Update downloaded. The installer will show its own progress while files are replaced.",
-                {
-                    "script": str(ps1),
-                    "version": expected_version,
-                    "log_path": str(log_path),
-                },
-            )
-        except Exception as exc:
-            self._emit("update_error", False, str(exc), {})
-        finally:
             self._set_busy(False)
 
     @staticmethod
