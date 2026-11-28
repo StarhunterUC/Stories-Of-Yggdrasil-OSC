@@ -399,6 +399,14 @@ function Write-UpdateLog([string]$text) {
 }
 
 function Restore-Update([string]$manifest, [string]$backup) {
+    function Get-UpdateHash([string]$path) {
+        $stream = [System.IO.File]::OpenRead($path)
+        try {
+            $sha256 = [System.Security.Cryptography.SHA256]::Create()
+            try { return [System.BitConverter]::ToString($sha256.ComputeHash($stream)).Replace("-", "") }
+            finally { $sha256.Dispose() }
+        } finally { $stream.Dispose() }
+    }
     $plan = @(Get-Content -LiteralPath $manifest -Raw | ConvertFrom-Json)
     foreach ($item in $plan) {
         $target = Join-Path $install $item.path
@@ -409,7 +417,7 @@ function Restore-Update([string]$manifest, [string]$backup) {
                 try { [System.IO.File]::Copy($saved, $target, $true); break }
                 catch { if ($retry -eq 4) { throw }; Start-Sleep -Milliseconds (200 * ($retry + 1)) }
             }
-            if ((Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash -ne $item.oldHash) {
+            if ((Get-UpdateHash $target) -ne $item.oldHash) {
                 throw "Rollback verification failed: $target"
             }
         } elseif (Test-Path -LiteralPath $target -PathType Leaf) {
@@ -471,6 +479,14 @@ $backupRoot = '__BACKUP__'
 $journal = Join-Path $backupRoot "pending.json"
 $operation = "prepare"
 $currentEntry = ""
+function Get-UpdateHash([string]$path) {
+    $stream = [System.IO.File]::OpenRead($path)
+    try {
+        $sha256 = [System.Security.Cryptography.SHA256]::Create()
+        try { return [System.BitConverter]::ToString($sha256.ComputeHash($stream)).Replace("-", "") }
+        finally { $sha256.Dispose() }
+    } finally { $stream.Dispose() }
+}
 function Retry-IO([scriptblock]$action) {
     for ($i = 0; $i -lt 5; $i++) {
         try { & $action; return }
@@ -629,10 +645,10 @@ try {
             $saved = Join-Path (Join-Path $backupRoot "files") $relative
             [System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($saved)) | Out-Null
             Retry-IO { [System.IO.File]::Copy($target, $saved, $true) }
-            $oldHash = (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash
-            if ((Get-FileHash -LiteralPath $saved -Algorithm SHA256).Hash -ne $oldHash) { throw "Backup verification failed: $target" }
+            $oldHash = (Get-UpdateHash $target)
+            if ((Get-UpdateHash $saved) -ne $oldHash) { throw "Backup verification failed: $target" }
         }
-        $plan += @{ path = $relative; existed = [bool]$exists; oldHash = $oldHash; newHash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash }
+        $plan += @{ path = $relative; existed = [bool]$exists; oldHash = $oldHash; newHash = (Get-UpdateHash $file.FullName) }
         if (($plan.Count % 10) -eq 0) { Progress "backup" 49 $plan.Count $allFiles.Count }
     }
     # Publish the rollback journal before any installed file is changed.
@@ -656,7 +672,7 @@ try {
     $index = 0
     foreach ($item in $plan) {
         $currentEntry = $item.path
-        if ((Get-FileHash -LiteralPath (Join-Path $install $item.path) -Algorithm SHA256).Hash -ne $item.newHash) {
+        if ((Get-UpdateHash (Join-Path $install $item.path)) -ne $item.newHash) {
             throw "Installed file checksum mismatch: $($item.path)"
         }
         $index++

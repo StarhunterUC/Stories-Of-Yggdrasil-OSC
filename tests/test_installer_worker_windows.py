@@ -25,6 +25,27 @@ class InstallerWorkerTests(unittest.TestCase):
             capture_output=True, text=True, timeout=90,
         )
 
+    def test_generated_parent_and_worker_parse(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            parent = SOURCE.split("script = r'''", 1)[1].split("\n'''", 1)[0]
+            worker = SOURCE.split("$workerCode = @'\n", 1)[1].split("\n'@", 1)[0]
+            for token in ("__PID__", "__ARCHIVE__", "__INSTALL__", "__VERSION__",
+                          "__LOG__", "__RESULT__", "__RECOVERY__", "__PHASEFILE__",
+                          "__OUTCOMEFILE__", "__BACKUP__"):
+                value = "123" if token == "__PID__" else "example"
+                parent = parent.replace(token, value)
+                worker = worker.replace(token, value)
+            for name, script in (("parent.ps1", parent), ("worker.ps1", worker)):
+                path = root / name
+                path.write_text(script, encoding="utf-8-sig")
+                quoted = str(path).replace("'", "''")
+                parser = "$tokens=$null; $errors=$null\n"
+                parser += "[void][System.Management.Automation.Language.Parser]::ParseFile('" + quoted + "', [ref]$tokens, [ref]$errors)\n"
+                parser += "if ($errors.Count) { $errors | Out-String | Write-Output; exit 1 }\n"
+                proc = self.run_ps(parser, root, "parse.ps1")
+                self.assertEqual(proc.returncode, 0, (name, proc.stdout, proc.stderr))
+
     def test_worker_and_rollback_preserve_unrelated_files(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
