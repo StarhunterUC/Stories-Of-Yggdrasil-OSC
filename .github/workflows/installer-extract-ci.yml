@@ -3,6 +3,7 @@ on:
   push:
     branches:
       - installer-extract-v8
+      - updater-reliability-prebuild14
 permissions:
   contents: read
 jobs:
