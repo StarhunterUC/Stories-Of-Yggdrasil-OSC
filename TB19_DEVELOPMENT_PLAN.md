@@ -19,3 +19,6 @@ On servers advertising event_status_lookup, the background client retains pendin
 
 ## Phase VIII desktop marker
 Require explicit developer opt-in plus alternating local SoY_TB19PairedBeacon 191/192, observed while the normal isolated Protocol 21 marker is valid; expires after 6 seconds and clears on avatar/schema reset. Ordinary TB18 beacon never grants TB19 support. Preserve explicit tool version when compatible fallback beacon arrives. Source audit now checks relocated route constants. Still not a release; Unity audit/publish and real SDK validation required.
+
+## Phase IX controlled build
+Queue envelopes contain a local generation and timestamp, stripped before HTTP. Invalidate on local avatar/profile/combat changes, reconnect, authoritative mode changes and relink; reject unsent events older than 2s. Already dispatched requests cannot be canceled; read-only status tracking stays intact. Build Windows artifact in CI without release publication; use dedicated test-profile launcher and checklist. No VPS writes.

@@ -689,6 +689,7 @@ class StoriesOSCAppV0814(StoriesOSCApp):
         if not name or not key:
             messagebox.showwarning("NPC Mode", "Select an NPC from the Sam.py roster first.")
             return
+        self._invalidate_contact_context()
         npc_cfg = self.config.setdefault("npc_mode", {})
         npc_cfg["enabled"] = True
         npc_cfg["enemy_name"] = name
@@ -708,6 +709,7 @@ class StoriesOSCAppV0814(StoriesOSCApp):
         self._refresh_npc_attacker_status()
 
     def disable_npc_mode(self) -> None:
+        self._invalidate_contact_context()
         self.npc_mode_var.set(False)
         self.config.setdefault("npc_mode", {})["enabled"] = False
         save_config(self.config)
@@ -837,6 +839,7 @@ class StoriesOSCAppV0814(StoriesOSCApp):
             messagebox.showerror("Support Bundle", f"Could not create the support bundle.\n\n{exc}")
 
     def reconnect_all(self) -> None:
+        self._invalidate_contact_context()
         if self.osc.running:
             self.restart_listener()
         else:

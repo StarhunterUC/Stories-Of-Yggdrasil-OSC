@@ -66,6 +66,7 @@ class SamClient:
         self._last_heartbeat_emit_at = 0.0
         self._paired_status_supported = False
         self._paired_pending: dict[str, PendingContact] = {}
+        self._contact_generation = 0
 
     def reconfigure(self, config: dict[str, Any]) -> None:
         with self._lock:
@@ -73,6 +74,8 @@ class SamClient:
             new_token = str(config.get("token") or "")
             old_base = self._base_url(self._config)
             new_base = self._base_url(config)
+            if self._contact_context(self._config) != self._contact_context(config):
+                self._contact_generation += 1
             self._config = dict(config)
             self._next_poll_at = 0.0
             if old_token != new_token or old_base != new_base:
@@ -142,6 +145,18 @@ class SamClient:
         # applying damage twice.
         self._commands.put(("combat_event", dict(payload)))
 
+    def invalidate_queued_contacts(self) -> None:
+        """Cancel unsent contact commands; keep read-only tracking of sent events."""
+        with self._lock:
+            self._contact_generation += 1
+
+    def _enqueue_contact(self, command, payload):
+        with self._lock:
+            # Internal queue fields are stripped before the HTTP request.
+            envelope = {**payload, "_queue_generation": self._contact_generation,
+                        "_queue_time": time.monotonic()}
+            self._commands.put((command, envelope))
+
     def pvp_attack_attempt(self, tier: str, event_id: str, *, runtime_id: str = "") -> None:
         payload = {
             "tier": str(tier or "average"),
@@ -149,7 +164,7 @@ class SamClient:
         }
         if runtime_id:
             payload["runtime_id"] = str(runtime_id)
-        self._commands.put(("pvp_attack_attempt", payload))
+        self._enqueue_contact("pvp_attack_attempt", payload)
 
     def pvp_hit_receipt(self, tier: str, event_id: str, *, runtime_id: str = "") -> None:
         payload = {
@@ -158,7 +173,7 @@ class SamClient:
         }
         if runtime_id:
             payload["runtime_id"] = str(runtime_id)
-        self._commands.put(("pvp_hit_receipt", payload))
+        self._enqueue_contact("pvp_hit_receipt", payload)
 
     def helpful_item_self_use(self, item_id: int, event_id: str, *, runtime_id: str = "") -> None:
         payload = {
@@ -167,7 +182,7 @@ class SamClient:
         }
         if runtime_id:
             payload["runtime_id"] = str(runtime_id)
-        self._commands.put(("helpful_item_self", payload))
+        self._enqueue_contact("helpful_item_self", payload)
 
     def helpful_item_attempt(self, item_id: int, event_id: str, *, runtime_id: str = "") -> None:
         payload = {
@@ -176,7 +191,7 @@ class SamClient:
         }
         if runtime_id:
             payload["runtime_id"] = str(runtime_id)
-        self._commands.put(("helpful_item_attempt", payload))
+        self._enqueue_contact("helpful_item_attempt", payload)
 
     def helpful_item_receipt(self, item_id: int, event_id: str, *, runtime_id: str = "") -> None:
         payload = {
@@ -185,7 +200,7 @@ class SamClient:
         }
         if runtime_id:
             payload["runtime_id"] = str(runtime_id)
-        self._commands.put(("helpful_item_receipt", payload))
+        self._enqueue_contact("helpful_item_receipt", payload)
 
     def restore_npc_hp(self, payload: dict[str, Any]) -> None:
         self._commands.put(("npc_restore_hp", dict(payload)))
@@ -429,10 +444,24 @@ class SamClient:
                    data, source=command)
 
     def _send_paired_contact(self, command, payload):
-        config = self._snapshot_config()
+        payload = dict(payload)
+        generation = payload.pop("_queue_generation", None)
+        queued_at = payload.pop("_queue_time", None)
+        with self._lock:
+            config = dict(self._config)
+            current_generation = self._contact_generation
         context = self._contact_context(config)
         event_id = str(payload.get("event_id") or "")
         started = time.monotonic()
+        if generation is not None and (
+            generation != current_generation or not context[1] or not context[2]
+            or queued_at is None or not 0 <= started - queued_at <= 2.0
+        ):
+            self._emit_contact(command, event_id,
+                {"ok":False, "pending":False, "applied":False,
+                 "reason_code":"local_queue_invalidated",
+                 "message":"Unsent contact discarded: combat context changed or queue expired."}, ok=False)
+            return
         can_lookup = command in PAIR_ROUTES and self._paired_status_supported and bool(event_id)
         path = PAIR_ROUTES.get(command, "/helpful-item/self")
         try:

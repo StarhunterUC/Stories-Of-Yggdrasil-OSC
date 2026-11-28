@@ -16,3 +16,22 @@ jobs:
       - run: python -m pip install -r requirements-build.txt
       - run: python -m pytest -q
       - run: python audit_source.py
+
+      - name: Build isolated Windows test artifact
+        shell: pwsh
+        run: |
+          pyinstaller --noconfirm --clean "Stories Of Yggdrasil OSC.spec"
+          $root = "tb19-test/Stories Of Yggdrasil OSC"
+          New-Item -ItemType Directory -Force -Path $root | Out-Null
+          Copy-Item "dist/Stories Of Yggdrasil OSC/*" $root -Recurse -Force
+          Copy-Item version.json, TB19_TEST_CHECKLIST.md, Launch-TB19-Test.cmd $root -Force
+          Compress-Archive -Path $root -DestinationPath TB19-Desktop-DEV-TEST.zip -Force
+          $hash = (Get-FileHash TB19-Desktop-DEV-TEST.zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  TB19-Desktop-DEV-TEST.zip" | Set-Content TB19-Desktop-DEV-TEST.zip.sha256 -Encoding ascii
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TB19-Desktop-DEV-TEST
+          path: |
+            TB19-Desktop-DEV-TEST.zip
+            TB19-Desktop-DEV-TEST.zip.sha256
+          retention-days: 14

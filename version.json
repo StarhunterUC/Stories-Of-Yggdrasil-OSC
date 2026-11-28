@@ -1,9 +1,9 @@
 {
   "product": "Stories Of Yggdrasil OSC",
-  "version": "0.8.22-prebuild.14",
+  "version": "0.8.22-prebuild.15",
   "channel": "pre-build",
   "api_minimum": "0.8.13",
-  "unity_tool": "0.5.10-TB18.2",
+  "unity_tool": "0.5.11-TB18.2",
   "api_recommended": "0.8.19",
   "unity_protocol": 21
 }

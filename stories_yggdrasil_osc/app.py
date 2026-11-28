@@ -770,6 +770,15 @@ class StoriesOSCApp:
             minimized = False
         self.root.after(125 if minimized else self.POLL_MS, self._poll)
 
+    def _invalidate_contact_context(self) -> None:
+        client = getattr(self, "sam_client", None)
+        invalidate = getattr(client, "invalidate_queued_contacts", None)
+        if callable(invalidate):
+            invalidate()
+        edges = getattr(self, "_paired_ability_edges", None)
+        if edges is not None:
+            edges.reset()
+
     def _handle_osc_event(self, event: OSCEvent) -> None:
         if event.kind == "system":
             return
@@ -777,6 +786,7 @@ class StoriesOSCApp:
             self._handle_combat_identity_osc(event)
             return
         if event.address == "/avatar/change":
+            self._invalidate_contact_context()
             self._paired_ability_edges = AbilityContactEdges()
             self.last_avatar_id = str(event.values[0]) if event.values else "—"
             self.output_cache.clear()
@@ -809,6 +819,7 @@ class StoriesOSCApp:
                 if self.avatar_compatibility.compatible and not previously_compatible:
                     self._append_activity("AVATAR", "Unity marker verified: " + self.avatar_compatibility.ui_summary())
                 elif previously_compatible and not self.avatar_compatibility.compatible:
+                    self._invalidate_contact_context()
                     self._append_activity("UPDATE", "Unity marker became invalid: " + self.avatar_compatibility.block_reason())
                 return
 
@@ -961,6 +972,8 @@ class StoriesOSCApp:
         return True
 
     def _on_result(self, result: EventResult) -> None:
+        if result.accepted and result.event == "combat_toggle":
+            self._invalidate_contact_context()
         category = "EVENT" if result.accepted else "IGNORED"
         if result.event in {"damage", "dot_damage"}: category = "DAMAGE"
         elif result.event in {"healing", "revive"}: category = "HEAL"
@@ -1355,6 +1368,7 @@ class StoriesOSCApp:
         cfg["enabled"] = False
         save_config(self.config)
         self.sam_client.reconfigure(cfg)
+        self._invalidate_contact_context()
         self.remote_character = {}
         self.remote_state = {}
         self._paired_result_notices = {}
@@ -2042,9 +2056,7 @@ class StoriesOSCApp:
         self.remote_state = dict(state)
         authority = SessionAuthority.from_state(state)
         if (authority != previous_authority or state.get("profile_mode") != getattr(self, "_paired_previous_mode", None)):
-            edges = getattr(self, "_paired_ability_edges", None)
-            if edges is not None:
-                edges.reset()
+            self._invalidate_contact_context()
         self._paired_previous_mode = state.get("profile_mode")
         if (authority.revision, authority.mixed, authority.paired, bool(authority.runtime_id)) != (
                 previous_authority.revision, previous_authority.mixed, previous_authority.paired, bool(previous_authority.runtime_id)):

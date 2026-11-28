@@ -72,11 +72,15 @@ class MixedRoutingTests(unittest.TestCase):
         self.assertEqual(self.app.sam_client.pvp_attack_attempt.call_count, 2)
 
     def test_transport_keeps_legacy_payload_and_captures_runtime(self):
-        c = SamClient.__new__(SamClient)
-        c._commands = queue.Queue()
+        c = SamClient(queue.Queue(), {"token":"test","enabled":True})
+        def wire():
+            command, payload = c._commands.get_nowait()
+            self.assertIn("_queue_generation", payload)
+            self.assertIn("_queue_time", payload)
+            return command, {k:v for k,v in payload.items() if not k.startswith("_queue_")}
         c.pvp_attack_attempt("weak","old")
-        self.assertEqual(c._commands.get_nowait(), ("pvp_attack_attempt",{"tier":"weak","event_id":"old"}))
+        self.assertEqual(wire(), ("pvp_attack_attempt",{"tier":"weak","event_id":"old"}))
         c.pvp_hit_receipt("strong","new",runtime_id="a"*32)
-        self.assertEqual(c._commands.get_nowait(), ("pvp_hit_receipt",{"tier":"strong","event_id":"new","runtime_id":"a"*32}))
+        self.assertEqual(wire(), ("pvp_hit_receipt",{"tier":"strong","event_id":"new","runtime_id":"a"*32}))
         c.helpful_item_attempt(1,"item",runtime_id="b"*32)
-        self.assertEqual(c._commands.get_nowait(), ("helpful_item_attempt",{"item_id":1,"event_id":"item","runtime_id":"b"*32}))
+        self.assertEqual(wire(), ("helpful_item_attempt",{"item_id":1,"event_id":"item","runtime_id":"b"*32}))
