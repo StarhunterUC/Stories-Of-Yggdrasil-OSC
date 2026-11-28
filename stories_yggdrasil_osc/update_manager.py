@@ -357,6 +357,7 @@ $journal = Join-Path $backupRoot "pending.json"
 $worker = $null
 $launched = $null
 $committed = $false
+$anotherInstance = $false
 $phaseName = "prepare"
 
 $form = New-Object System.Windows.Forms.Form
@@ -404,7 +405,10 @@ function Restore-Update([string]$manifest, [string]$backup) {
         if ($item.existed) {
             $saved = Join-Path (Join-Path $backup "files") $item.path
             if (!(Test-Path -LiteralPath $saved -PathType Leaf)) { throw "Missing rollback file: $saved" }
-            [System.IO.File]::Copy($saved, $target, $true)
+            for ($retry = 0; $retry -lt 5; $retry++) {
+                try { [System.IO.File]::Copy($saved, $target, $true); break }
+                catch { if ($retry -eq 4) { throw }; Start-Sleep -Milliseconds (200 * ($retry + 1)) }
+            }
             if ((Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash -ne $item.oldHash) {
                 throw "Rollback verification failed: $target"
             }
@@ -435,6 +439,15 @@ try {
         if ($waitCount -gt 240) { throw "Timed out waiting for the application to close." }
     }
 
+    # Refuse to overwrite a second running instance from this installation.
+    $targetExe = Join-Path $install "Stories Of Yggdrasil OSC.exe"
+    foreach ($process in @(Get-Process -Name "Stories Of Yggdrasil OSC" -ErrorAction SilentlyContinue)) {
+        try { $processPath = $process.Path } catch { $processPath = $null }
+        if ($processPath -and [string]::Equals($processPath, $targetExe, [StringComparison]::OrdinalIgnoreCase)) {
+            $anotherInstance = $true
+            throw "Another instance of this installation is running. Close it before updating."
+        }
+    }
     # Recover an interrupted transaction before starting another one.
     foreach ($previous in @(Get-ChildItem -LiteralPath $recoveryRoot -Directory)) {
         $pending = Join-Path $previous.FullName "pending.json"
@@ -786,7 +799,7 @@ catch {
         [System.Windows.Forms.MessageBoxIcon]::Error
     ) | Out-Null
     $oldExe = Join-Path $install "Stories Of Yggdrasil OSC.exe"
-    if ($rollbackOk -and (Test-Path -LiteralPath $oldExe)) { Start-Process -FilePath $oldExe -WorkingDirectory $install }
+    if ($rollbackOk -and !$anotherInstance -and (Test-Path -LiteralPath $oldExe)) { Start-Process -FilePath $oldExe -WorkingDirectory $install }
     $form.Close()
 }
 finally {
@@ -806,7 +819,13 @@ finally {
             }
         }
         # Legacy staging names are narrowly matched and must be older than seven days.
+        $legacyWorkerActive = $true
+        try {
+            $legacyWorkerActive = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction Stop |
+                Where-Object { $_.CommandLine -match 'StoriesOSC_worker_' }).Count -gt 0
+        } catch {}
         foreach ($old in @(Get-ChildItem -LiteralPath $env:TEMP -Directory -Filter "StoriesOSC_Staging_*" -ErrorAction SilentlyContinue)) {
+            if ($legacyWorkerActive) { break }
             if ($old.Name -match '^StoriesOSC_Staging_(?:[0-9]+|[a-fA-F0-9]{32}) { try { $installerLock.ReleaseMutex() } catch {} }
     if ($installerLock) { $installerLock.Dispose() }
     if (!$form.IsDisposed) { $form.Close() }
