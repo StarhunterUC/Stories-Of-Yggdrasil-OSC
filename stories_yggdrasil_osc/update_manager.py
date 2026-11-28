@@ -5,6 +5,7 @@ import json
 import os
 import queue
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -59,6 +60,65 @@ def _select_release(releases: list[dict[str, Any]], channel: str) -> dict[str, A
     if not eligible:
         return None
     return max(eligible, key=lambda release: _version_tuple(_release_version(release)))
+
+
+def validate_update_archive(archive: Path, expected_version: str) -> None:
+    """Reject ambiguous Windows paths and invalid packages before closing the app."""
+    with zipfile.ZipFile(archive) as package:
+        entries = package.infolist()
+        if not entries or len(entries) > 12000:
+            raise ValueError("Release contains an invalid number of entries.")
+        if sum(e.file_size for e in entries) > 2147483648:
+            raise ValueError("Release exceeds unpacked size limit.")
+        paths: dict[str, bool] = {}
+        spelling: dict[str, str] = {}
+        files: dict[str, zipfile.ZipInfo] = {}
+        for entry in entries:
+            name = entry.filename.replace("\\", "/")
+            directory = name.endswith("/")
+            parts = name.removesuffix("/").split("/")
+            for part in parts:
+                if (not part or part in {".", ".."} or part.endswith((" ", "."))
+                        or re.search(r'[<>:"|?*\x00-\x1f]', part)
+                        or re.fullmatch(r"(?i:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])",
+                                        part.split(".")[0].rstrip(" "))):
+                    raise ValueError(f"Invalid Windows archive path: {name!r}")
+            if (entry.external_attr >> 16) & 0o170000 == 0o120000:
+                raise ValueError(f"Unsupported symbolic link: {name!r}")
+            key = "/".join(parts).casefold()
+            if key in paths:
+                raise ValueError(f"Duplicate Windows archive path: {name!r}")
+            paths[key] = directory
+            if not directory:
+                files[key] = entry
+            for index in range(1, len(parts) + 1):
+                prefix = "/".join(parts[:index])
+                previous = spelling.setdefault(prefix.casefold(), prefix)
+                if previous != prefix:
+                    raise ValueError(f"Case-conflicting archive path: {name!r}")
+        for key in paths:
+            parent = key
+            while "/" in parent:
+                parent = parent.rsplit("/", 1)[0]
+                if parent in files:
+                    raise ValueError(f"File/directory archive conflict: {parent!r}")
+        exe = "stories of yggdrasil osc.exe"
+        roots = [prefix for prefix in ("", "stories of yggdrasil osc/") if prefix + exe in files]
+        if len(roots) != 1:
+            raise ValueError("Release does not contain exactly one application root.")
+        prefix = roots[0]
+        if prefix and any(not (k.startswith(prefix) or k == prefix.rstrip("/")) for k in paths):
+            raise ValueError("Release contains files outside its application root.")
+        if prefix + "version.json" not in files or not files[prefix + exe].file_size:
+            raise ValueError("Release executable or version metadata is missing.")
+        metadata = files[prefix + "version.json"]
+        if metadata.file_size > 65536:
+            raise ValueError("Release version metadata is too large.")
+        if json.loads(package.read(metadata).decode("utf-8-sig")).get("version") != expected_version:
+            raise ValueError("Release version metadata does not match the requested version.")
+        bad = package.testzip()
+        if bad is not None:
+            raise ValueError(f"ZIP integrity check failed: {bad}")
 
 
 class UpdateManager:
@@ -204,6 +264,8 @@ class UpdateManager:
             self._set_busy(False)
 
     def _install_worker(self, release: dict[str, Any]) -> None:
+        temp_dir = None
+        handed_off = False
         try:
             asset_url = str(release.get("asset_url") or "")
             asset_name = str(release.get("asset_name") or "Stories_OSC_Update.zip")
@@ -211,6 +273,8 @@ class UpdateManager:
             if not asset_url:
                 raise RuntimeError("The GitHub release has no downloadable Windows ZIP asset.")
 
+            if Path(asset_name).name != asset_name or any(c in asset_name for c in "\\/:"):
+                raise ValueError("Invalid update asset filename.")
             temp_dir = Path(tempfile.mkdtemp(prefix="stories_osc_update_"))
             archive = temp_dir / asset_name
             self._progress(1, "Connecting to the release download…", "download")
@@ -255,6 +319,8 @@ class UpdateManager:
                 if actual != expected:
                     raise RuntimeError("The downloaded update failed checksum verification.")
 
+            self._progress(84, "Validating archive paths and contents…", "verify")
+            validate_update_archive(archive, expected_version)
             self._progress(88, "Preparing the updater…", "prepare")
             install_dir = (
                 Path(sys.executable).resolve().parent
@@ -265,6 +331,9 @@ class UpdateManager:
             app_data.mkdir(parents=True, exist_ok=True)
             log_path = app_data / "update_install.log"
             result_path = app_data / "update_result.json"
+            install_key = hashlib.sha256(str(install_dir).casefold().encode("utf-8")).hexdigest()[:16]
+            recovery_root = app_data / "update_recovery" / install_key
+            recovery_root.mkdir(parents=True, exist_ok=True)
             ps1 = temp_dir / "install_update.ps1"
 
             def ps_quote(value: Path | str) -> str:
@@ -280,7 +349,16 @@ $install = '__INSTALL__'
 $expectedVersion = '__VERSION__'
 $logPath = '__LOG__'
 $resultPath = '__RESULT__'
-$staging = Join-Path $env:TEMP "StoriesOSC_Staging___PID__"
+$attemptRoot = Split-Path -Parent $archive
+$recoveryRoot = '__RECOVERY__'
+$attemptId = [guid]::NewGuid().ToString("N")
+$backupRoot = Join-Path $recoveryRoot $attemptId
+$journal = Join-Path $backupRoot "pending.json"
+$worker = $null
+$launched = $null
+$committed = $false
+$anotherInstance = $false
+$phaseName = "prepare"
 
 $form = New-Object System.Windows.Forms.Form
 $form.Text = "Stories Of Yggdrasil OSC Update"
@@ -316,9 +394,55 @@ function Set-UpdateProgress([int]$value, [string]$text) {
 
 function Write-UpdateLog([string]$text) {
     $line = "$(Get-Date -Format o) $text"
-    Add-Content -Path $logPath -Value $line -Encoding UTF8
+    try { Add-Content -LiteralPath $logPath -Value $line -Encoding UTF8 } catch {}
+    try { Add-Content -LiteralPath (Join-Path $recoveryRoot "installer.log") -Value $line -Encoding UTF8 } catch {}
 }
 
+function Restore-Update([string]$manifest, [string]$backup) {
+    function Get-UpdateHash([string]$path) {
+        $stream = [System.IO.File]::OpenRead($path)
+        try {
+            $sha256 = [System.Security.Cryptography.SHA256]::Create()
+            try { return [System.BitConverter]::ToString($sha256.ComputeHash($stream)).Replace("-", "") }
+            finally { $sha256.Dispose() }
+        } finally { $stream.Dispose() }
+    }
+    # Windows PowerShell 5.1 emits a JSON array as a single pipeline object.
+    # Assign directly: @(... | ConvertFrom-Json) can create a nested array.
+    $plan = Get-Content -LiteralPath $manifest -Raw | ConvertFrom-Json
+    if ($null -eq $plan) { throw "Empty rollback journal: $manifest" }
+    # Validate the entire journal before touching installed files.
+    foreach ($item in $plan) {
+        if ($null -eq $item -or $item.path -isnot [string] -or
+            [string]::IsNullOrWhiteSpace($item.path) -or $item.existed -isnot [bool]) {
+            throw "Invalid rollback journal entry: $manifest"
+        }
+        if ([System.IO.Path]::IsPathRooted($item.path) -or $item.path.Contains(':') -or
+            ($item.path -split '[\\/]') -contains '..') {
+            throw "Unsafe rollback journal path: $($item.path)"
+        }
+        if ($item.existed -and $item.oldHash -notmatch '^[A-Fa-f0-9]{64}$') {
+            throw "Invalid rollback checksum: $($item.path)"
+        }
+    }
+    foreach ($item in $plan) {
+        $target = Join-Path $install $item.path
+        if ($item.existed) {
+            $saved = Join-Path (Join-Path $backup "files") $item.path
+            if (!(Test-Path -LiteralPath $saved -PathType Leaf)) { throw "Missing rollback file: $saved" }
+            for ($retry = 0; $retry -lt 5; $retry++) {
+                try { [System.IO.File]::Copy($saved, $target, $true); break }
+                catch { if ($retry -eq 4) { throw }; Start-Sleep -Milliseconds (200 * ($retry + 1)) }
+            }
+            if ((Get-UpdateHash $target) -ne $item.oldHash) {
+                throw "Rollback verification failed: $target"
+            }
+        } elseif (Test-Path -LiteralPath $target -PathType Leaf) {
+            Remove-Item -LiteralPath $target -Force -ErrorAction Stop
+        }
+    }
+    Remove-Item -LiteralPath $manifest -Force -ErrorAction Stop
+}
 try {
     try {
         $lockAcquired = $installerLock.WaitOne(0)
@@ -330,7 +454,8 @@ try {
         exit 3
     }
     New-Item -ItemType Directory -Force -Path (Split-Path $logPath -Parent) | Out-Null
-    Write-UpdateLog "Installer started. Target=$install Expected=$expectedVersion"
+    Write-UpdateLog "Installer started. Target=$install Expected=$expectedVersion Attempt=$attemptId"
+    if ($install -match "(?i)\\OneDrive[^\\]*\\") { Write-UpdateLog "Warning: installation is in a OneDrive-synced path." }
     $waitCount = 0
     while (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue) {
         Start-Sleep -Milliseconds 250
@@ -339,10 +464,26 @@ try {
         if ($waitCount -gt 240) { throw "Timed out waiting for the application to close." }
     }
 
-    $phasePath = Join-Path (Split-Path $logPath -Parent) "update_phase.json"
-    $attemptId = [guid]::NewGuid().ToString("N")
+    # Refuse to overwrite a second running instance from this installation.
+    $targetExe = Join-Path $install "Stories Of Yggdrasil OSC.exe"
+    foreach ($process in @(Get-Process -Name "Stories Of Yggdrasil OSC" -ErrorAction SilentlyContinue)) {
+        try { $processPath = $process.Path } catch { $processPath = $null }
+        if ($processPath -and [string]::Equals($processPath, $targetExe, [StringComparison]::OrdinalIgnoreCase)) {
+            $anotherInstance = $true
+            throw "Another instance of this installation is running. Close it before updating."
+        }
+    }
+    # Recover an interrupted transaction before starting another one.
+    foreach ($previous in @(Get-ChildItem -LiteralPath $recoveryRoot -Directory)) {
+        $pending = Join-Path $previous.FullName "pending.json"
+        if (Test-Path -LiteralPath $pending) {
+            Write-UpdateLog "Recovering interrupted transaction: $pending"
+            Restore-Update $pending $previous.FullName
+        }
+    }
+    $phasePath = Join-Path $attemptRoot "update_phase.json"
     $workerResult = Join-Path (Split-Path $logPath -Parent) ("update_worker_result_" + $attemptId + ".json")
-    $workerScript = Join-Path $env:TEMP ("StoriesOSC_worker_" + $attemptId + ".ps1")
+    $workerScript = Join-Path $attemptRoot "worker.ps1"
     # This must run before the worker, or an old 92% phase can be shown.
     Remove-Item -LiteralPath $phasePath, $workerResult, $resultPath -Force -ErrorAction SilentlyContinue
     $workerCode = @'
@@ -350,7 +491,42 @@ $ErrorActionPreference = "Stop"
 $archive = '__ARCHIVE__'
 $install = '__INSTALL__'
 $expected = '__VERSION__'
-$stageDir = Join-Path $env:TEMP ("StoriesOSC_Staging_" + [guid]::NewGuid().ToString("N"))
+$stageDir = Join-Path (Split-Path -Parent $archive) ("StoriesOSC_Staging_" + [guid]::NewGuid().ToString("N"))
+$backupRoot = '__BACKUP__'
+$journal = Join-Path $backupRoot "pending.json"
+$operation = "prepare"
+$currentEntry = ""
+function Get-UpdateHash([string]$path) {
+    $stream = [System.IO.File]::OpenRead($path)
+    try {
+        $sha256 = [System.Security.Cryptography.SHA256]::Create()
+        try { return [System.BitConverter]::ToString($sha256.ComputeHash($stream)).Replace("-", "") }
+        finally { $sha256.Dispose() }
+    } finally { $stream.Dispose() }
+}
+function Retry-IO([scriptblock]$action) {
+    for ($i = 0; $i -lt 5; $i++) {
+        try { & $action; return }
+        catch {
+            $cause = $_.Exception
+            while ($cause.InnerException) { $cause = $cause.InnerException }
+            if ($i -eq 4 -or ($cause -isnot [System.IO.IOException] -and $cause -isnot [System.UnauthorizedAccessException])) { throw }
+            Start-Sleep -Milliseconds (150 * ($i + 1))
+        }
+    }
+}
+function Assert-SafeDestination([string]$path) {
+    $cursor = $path
+    while ($cursor) {
+        if (Test-Path -LiteralPath $cursor) {
+            $item = Get-Item -LiteralPath $cursor -Force
+            if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+                throw "Refusing to write through reparse point: $cursor"
+            }
+        }
+        $cursor = [System.IO.Path]::GetDirectoryName($cursor)
+    }
+}
 $phasePath = '__PHASEFILE__'
 $outcomePath = '__OUTCOMEFILE__'
 function Progress([string]$stage, [int]$percent, [int]$fileIndex = 0, [int]$fileTotal = 0, [long]$bytes = 0) {
@@ -365,8 +541,8 @@ function Progress([string]$stage, [int]$percent, [int]$fileIndex = 0, [int]$file
         try {
             [System.IO.File]::WriteAllText($phasePath, $statusJson, [System.Text.Encoding]::UTF8)
             return
-        } catch [System.IO.IOException] {
-            if ($attempt -eq 7) { throw "Could not update installer progress checkpoint after retries." }
+        } catch {
+            if ($attempt -eq 7) { return }
             Start-Sleep -Milliseconds 40
         }
     }
@@ -393,6 +569,8 @@ try {
         $lastCheckpoint = [DateTime]::UtcNow
         $buffer = New-Object byte[] (1024 * 1024)
         foreach ($entry in $entries) {
+            $operation = "extract"
+            $currentEntry = $entry.FullName
             $name = $entry.FullName.Replace([char]'/', [char]'\')
             if ([string]::IsNullOrWhiteSpace($name) -or $name.Contains(':') -or $name.StartsWith('\')) {
                 throw "Release contains an invalid archive path."
@@ -406,18 +584,27 @@ try {
             }
             $isDirectory = $name.EndsWith('\')
             if ($isDirectory) {
-                [System.IO.Directory]::CreateDirectory($target) | Out-Null
+                Retry-IO { [System.IO.Directory]::CreateDirectory($target) | Out-Null }
             } else {
-                [System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($target)) | Out-Null
+                Retry-IO { [System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($target)) | Out-Null }
                 $inputStream = $entry.Open()
-                # Staging is a fresh GUID-scoped directory. Using Create
-                # permits a repeated archive entry to replace the earlier one,
-                # instead of aborting installation with ERROR_FILE_EXISTS.
-                # Paths and link types are already checked above.
-                $outputStream = [System.IO.File]::Open($target,
-                    [System.IO.FileMode]::Create,
-                    [System.IO.FileAccess]::Write,
-                    [System.IO.FileShare]::None)
+                $outputStream = $null
+                try {
+                    for ($retry = 0; $retry -lt 5; $retry++) {
+                        try {
+                            $outputStream = [System.IO.File]::Open($target,
+                                [System.IO.FileMode]::Create,
+                                [System.IO.FileAccess]::Write,
+                                [System.IO.FileShare]::None)
+                            break
+                        } catch {
+                            $cause = $_.Exception
+                            while ($cause.InnerException) { $cause = $cause.InnerException }
+                            if ($retry -eq 4 -or ($cause -isnot [System.IO.IOException] -and $cause -isnot [System.UnauthorizedAccessException])) { throw }
+                            Start-Sleep -Milliseconds (150 * ($retry + 1))
+                        }
+                    }
+                } catch { $inputStream.Dispose(); throw }
                 try {
                     while (($bytesRead = $inputStream.Read($buffer, 0, $buffer.Length)) -gt 0) {
                         $outputStream.Write($buffer, 0, $bytesRead)
@@ -453,11 +640,61 @@ try {
     if (!(Test-Path -LiteralPath (Join-Path $source "Stories Of Yggdrasil OSC.exe"))) {
         throw "Release does not contain the application executable."
     }
+    $operation = "preflight"
+    $currentEntry = "version.json"
+    $stagedVersion = (Get-Content -LiteralPath (Join-Path $source "version.json") -Raw | ConvertFrom-Json).version
+    if ($stagedVersion -ne $expected) { throw "Staged version differs from expected release." }
+    Progress "backup" 48
+    $operation = "backup"
+    $plan = @()
+    $sourceRoot = $source.TrimEnd([char]'\') + '\'
+    $allFiles = @(Get-ChildItem -LiteralPath $source -Recurse -File -Force)
+    [System.IO.Directory]::CreateDirectory((Join-Path $backupRoot "files")) | Out-Null
+    foreach ($file in $allFiles) {
+        $relative = $file.FullName.Substring($sourceRoot.Length)
+        $currentEntry = $relative
+        $target = Join-Path $install $relative
+        Assert-SafeDestination $target
+        $exists = Test-Path -LiteralPath $target
+        $oldHash = ""
+        if ($exists) {
+            if (!(Test-Path -LiteralPath $target -PathType Leaf)) { throw "Destination file/directory conflict: $target" }
+            $saved = Join-Path (Join-Path $backupRoot "files") $relative
+            [System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($saved)) | Out-Null
+            Retry-IO { [System.IO.File]::Copy($target, $saved, $true) }
+            $oldHash = (Get-UpdateHash $target)
+            if ((Get-UpdateHash $saved) -ne $oldHash) { throw "Backup verification failed: $target" }
+        }
+        $plan += @{ path = $relative; existed = [bool]$exists; oldHash = $oldHash; newHash = (Get-UpdateHash $file.FullName) }
+        if (($plan.Count % 10) -eq 0) { Progress "backup" 49 $plan.Count $allFiles.Count }
+    }
+    # Publish the rollback journal before any installed file is changed.
+    ConvertTo-Json -InputObject @($plan) -Depth 4 | Set-Content -LiteralPath ($journal + ".tmp") -Encoding UTF8
+    [System.IO.File]::Move(($journal + ".tmp"), $journal)
+    $operation = "copy"
     Progress "copy" 50
-    New-Item -ItemType Directory -Force -Path $install | Out-Null
-    & robocopy $source $install /E /COPY:DAT /DCOPY:DAT /R:2 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null
-    if ($LASTEXITCODE -gt 7) { throw "Robocopy failed: $LASTEXITCODE" }
+    $index = 0
+    foreach ($item in $plan) {
+        $currentEntry = $item.path
+        $target = Join-Path $install $item.path
+        $from = Join-Path $source $item.path
+        Assert-SafeDestination $target
+        Retry-IO { [System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($target)) | Out-Null }
+        Retry-IO { [System.IO.File]::Copy($from, $target, $true) }
+        $index++
+        if (($index % 10) -eq 0) { Progress "copy" (50 + [int](30 * $index / $plan.Count)) $index $plan.Count }
+    }
+    $operation = "verify"
     Progress "verify" 82
+    $index = 0
+    foreach ($item in $plan) {
+        $currentEntry = $item.path
+        if ((Get-UpdateHash (Join-Path $install $item.path)) -ne $item.newHash) {
+            throw "Installed file checksum mismatch: $($item.path)"
+        }
+        $index++
+        if (($index % 10) -eq 0) { Progress "verify" (82 + [int](9 * $index / $plan.Count)) $index $plan.Count }
+    }
     $exe = Join-Path $install "Stories Of Yggdrasil OSC.exe"
     $metadata = Join-Path $install "version.json"
     if (!(Test-Path -LiteralPath $exe) -or !(Test-Path -LiteralPath $metadata)) {
@@ -470,13 +707,14 @@ try {
       ConvertTo-Json | Set-Content -LiteralPath $outcomePath -Encoding UTF8
     exit 0
 } catch {
-    @{ ok = $false; error = $_.Exception.Message } |
+    @{ ok = $false; error = "$operation [$currentEntry]: $($_.Exception.Message)"; operation = $operation; entry = $currentEntry } |
       ConvertTo-Json | Set-Content -LiteralPath $outcomePath -Encoding UTF8
     exit 1
 }
 '@
     $workerCode = $workerCode.Replace("__PHASEFILE__", $phasePath.Replace("'", "''"))
     $workerCode = $workerCode.Replace("__OUTCOMEFILE__", $workerResult.Replace("'", "''"))
+    $workerCode = $workerCode.Replace("__BACKUP__", $backupRoot.Replace("'", "''"))
     $workerCode | Set-Content -LiteralPath $workerScript -Encoding UTF8
     # An independent process avoids the Start-Job / Receive-Job completion
     # deadlock observed with the old PowerShell installer.
@@ -490,13 +728,13 @@ try {
     $totalSince = Get-Date
     $fileIndex = 0
     $fileTotal = 0
-    $phaseLabels = @{ extract = "Extracting update"; copy = "Copying updated files"; verify = "Verifying installation"; restart = "Preparing restart" }
+    $phaseLabels = @{ extract = "Extracting update"; backup = "Backing up installed files"; copy = "Copying updated files"; verify = "Verifying installation"; restart = "Preparing restart" }
     while ($true) {
         $worker.Refresh()
         if (Test-Path -LiteralPath $phasePath) {
             try {
                 $status = Get-Content -LiteralPath $phasePath -Raw | ConvertFrom-Json
-                if ($status.phase -in @("extract","copy","verify","restart")) {
+                if ($status.phase -in @("extract","backup","copy","verify","restart")) {
                     if ($status.phase -ne $lastPhase) {
                         $lastPhase = $status.phase
                         $phaseName = $lastPhase
@@ -521,7 +759,7 @@ try {
         if ($worker.HasExited) { break }
         if (((Get-Date) - $phaseSince).TotalSeconds -ge 180 -or
             ((Get-Date) - $totalSince).TotalSeconds -ge 900) {
-            try { $worker.Kill() } catch {}
+            try { $worker.Kill(); $worker.WaitForExit() } catch {}
             Write-UpdateLog "Worker timeout. Phase=$phaseName File=$fileIndex/$fileTotal"
             throw "Update worker stalled in phase $phaseName (file $fileIndex of $fileTotal)."
         }
@@ -551,6 +789,8 @@ try {
     Start-Sleep -Milliseconds 900
     $launched.Refresh()
     if ($launched.HasExited) { throw "Updated application exited immediately after restart." }
+    Move-Item -LiteralPath $journal -Destination (Join-Path $backupRoot "last_good.json") -ErrorAction Stop
+    $committed = $true
     @{ ok = $true; version = $installedVersion; installed_at = (Get-Date).ToString("o") } |
         ConvertTo-Json | Set-Content -LiteralPath $resultPath -Encoding UTF8
     Write-UpdateLog "Install succeeded. InstalledVersion=$installedVersion RestartPid=$($launched.Id)"
@@ -559,11 +799,32 @@ try {
 }
 catch {
     $message = $_.Exception.Message
+    if ($committed) {
+        Write-UpdateLog "Installation committed; post-install reporting failed: $message"
+        return
+    }
+    $rollbackOk = $true
+    try {
+        if ($worker -and !$worker.HasExited) { $worker.Kill(); $worker.WaitForExit() }
+        if ($launched -and !$launched.HasExited) { $launched.Kill(); $launched.WaitForExit() }
+        if (Test-Path -LiteralPath $journal) {
+            Set-UpdateProgress $bar.Value "Restoring previous installation…"
+            Restore-Update $journal $backupRoot
+            Write-UpdateLog "Rollback succeeded. Backup=$backupRoot"
+        }
+        # Do not launch if recovery of any earlier interrupted transaction failed.
+        if (@(Get-ChildItem -LiteralPath $recoveryRoot -Directory | Where-Object {
+            Test-Path -LiteralPath (Join-Path $_.FullName "pending.json")
+        }).Count -gt 0) { throw "An interrupted transaction still requires recovery." }
+    } catch {
+        $rollbackOk = $false
+        $message += " Rollback incomplete: $($_.Exception.Message). Recovery: $recoveryRoot"
+    }
     Write-UpdateLog "Install failed: $message"
-    $safePhase = if ($phaseName -in @("extract","copy","verify","restart")) { $phaseName } else { "unknown" }
+    $safePhase = if ($phaseName -in @("extract","backup","copy","verify","restart")) { $phaseName } else { "unknown" }
     @{ ok = $false; error = $message; phase = $safePhase; version = $expectedVersion; failed_at = (Get-Date).ToString("o") } |
         ConvertTo-Json | Set-Content -Path $resultPath -Encoding UTF8
-    Set-UpdateProgress 100 "Update failed."
+    Set-UpdateProgress $bar.Value "Update failed."
     [System.Windows.Forms.MessageBox]::Show(
         "The update could not be installed.`n`n$message`n`nLog: $logPath",
         "Stories OSC Update Failed",
@@ -571,11 +832,40 @@ catch {
         [System.Windows.Forms.MessageBoxIcon]::Error
     ) | Out-Null
     $oldExe = Join-Path $install "Stories Of Yggdrasil OSC.exe"
-    if (Test-Path $oldExe) { Start-Process $oldExe }
+    if ($rollbackOk -and !$anotherInstance -and (Test-Path -LiteralPath $oldExe)) { Start-Process -FilePath $oldExe -WorkingDirectory $install }
     $form.Close()
 }
 finally {
-    # Never block the UI deleting a potentially large staging tree.
+    # Close the visible dialog first. Only clean this attempt, never AppData settings.
+    if (!$form.IsDisposed) { $form.Close() }
+    if ($lockAcquired) {
+        try {
+            if (!$worker -or $worker.HasExited) {
+                Remove-Item -LiteralPath $attemptRoot -Recurse -Force -ErrorAction Stop
+            }
+        } catch { Write-UpdateLog "Attempt cleanup deferred: $($_.Exception.Message)" }
+        if ($committed) {
+            foreach ($previous in @(Get-ChildItem -LiteralPath $recoveryRoot -Directory)) {
+                if ($previous.FullName -ne $backupRoot -and !(Test-Path -LiteralPath (Join-Path $previous.FullName "pending.json"))) {
+                    try { Remove-Item -LiteralPath $previous.FullName -Recurse -Force -ErrorAction Stop } catch {}
+                }
+            }
+        }
+        # Legacy staging names are narrowly matched and must be older than seven days.
+        $legacyWorkerActive = $true
+        try {
+            $legacyWorkerActive = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction Stop |
+                Where-Object { $_.CommandLine -match 'StoriesOSC_worker_' }).Count -gt 0
+        } catch {}
+        foreach ($old in @(Get-ChildItem -LiteralPath $env:TEMP -Directory -Filter "StoriesOSC_Staging_*" -ErrorAction SilentlyContinue)) {
+            if ($legacyWorkerActive) { break }
+            if ($old.Name -match '^StoriesOSC_Staging_(?:[0-9]+|[a-fA-F0-9]{32})$' -and
+                $old.LastWriteTimeUtc -lt [DateTime]::UtcNow.AddDays(-7) -and
+                !($old.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+                try { Remove-Item -LiteralPath $old.FullName -Recurse -Force -ErrorAction Stop } catch {}
+            }
+        }
+    }
     if ($lockAcquired) { try { $installerLock.ReleaseMutex() } catch {} }
     if ($installerLock) { $installerLock.Dispose() }
     if (!$form.IsDisposed) { $form.Close() }
@@ -588,8 +878,10 @@ finally {
                 .replace("__VERSION__", expected_version.replace("'", "''"))
                 .replace("__LOG__", ps_quote(log_path))
                 .replace("__RESULT__", ps_quote(result_path))
+                .replace("__RECOVERY__", ps_quote(recovery_root))
             )
             ps1.write_text(script, encoding="utf-8-sig")
+            handed_off = True
             self._progress(100, "Update downloaded and ready to install.", "ready")
             self._emit(
                 "update_ready",
@@ -604,6 +896,8 @@ finally {
         except Exception as exc:
             self._emit("update_error", False, str(exc), {})
         finally:
+            if temp_dir is not None and not handed_off:
+                shutil.rmtree(temp_dir, ignore_errors=True)
             self._set_busy(False)
 
     @staticmethod

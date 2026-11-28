@@ -2075,7 +2075,15 @@ class StoriesOSCApp:
             self._hide_update_progress(2200)
             self._append_activity("UPDATE", f"Version {version} is available. Click Install update to begin.")
         elif event.kind == "update_current":
-            self.update_button.configure(text="Up to date", style="TButton", command=self.check_for_updates, state=tk.NORMAL)
+            self.latest_release = dict(event.data)
+            same_version = str(event.data.get("latest_version") or "") == __version__
+            can_repair = same_version and bool(event.data.get("asset_url"))
+            self.update_button.configure(
+                text="Up to date / Repair" if can_repair else "Up to date",
+                style="TButton",
+                command=self.repair_current_update if can_repair else self.check_for_updates,
+                state=tk.NORMAL,
+            )
             self._show_update_progress("The application is up to date.", 100)
             self._hide_update_progress(1200)
         elif event.kind == "update_ready":
@@ -2096,6 +2104,18 @@ class StoriesOSCApp:
                 self._append_activity("UPDATE", event.message)
                 if not self.update_check_automatic:
                     messagebox.showwarning("Update Check", event.message)
+
+    def repair_current_update(self) -> None:
+        if self.update_manager.busy:
+            return
+        if str(self.latest_release.get("latest_version") or "") != __version__:
+            self.check_for_updates(automatic=False)
+            return
+        if not messagebox.askyesno("Repair installation",
+                "Re-download and verify this exact version? Your AppData settings are not changed."):
+            return
+        self.update_button.configure(text="Downloading repair…", state=tk.DISABLED)
+        self.update_manager.download_and_install(self.latest_release)
 
     def install_available_update(self) -> None:
         if not self.latest_release:
