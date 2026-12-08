@@ -1,0 +1,37 @@
+name: Abyssal R6.9.1 Windows QA
+on:
+  push:
+    branches: ["qa/abyssal-r691"]
+permissions:
+  contents: read
+jobs:
+  windows-qa:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install build dependencies
+        run: python -m pip install -r requirements-build.txt
+      - name: Run tests
+        run: python -m pytest -q
+      - name: Audit source
+        run: python audit_source.py
+      - name: Build executable
+        run: pyinstaller --noconfirm --clean "Stories Of Yggdrasil OSC.spec"
+      - name: Verify executable
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem dist -Recurse -Filter "*.exe" | Where-Object { $_.Name -eq "Stories Of Yggdrasil OSC.exe" }
+          if (@($exe).Count -ne 1) { throw "Expected exactly one application executable" }
+          Get-FileHash $exe.FullName -Algorithm SHA256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: abyssal-r691-windows-qa
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7

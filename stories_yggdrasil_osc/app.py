@@ -49,6 +49,30 @@ THEME = {
 }
 
 
+def personal_armament_text(profile, *, player_mode=True):
+    """Optional server display metadata. Never used for combat authority."""
+    if not player_mode or not isinstance(profile, dict):
+        return ""
+    kit = profile.get("personal_kit")
+    if not isinstance(kit, dict) or kit.get("bound") is not True or type(kit.get("active")) is not bool:
+        return ""
+    weapon = kit.get("weapon")
+    plating = kit.get("plating")
+    allowed = ("Sword", "Greatsword", "Katana", "Daggers", "Spear", "Axe", "Hammer", "Scythe", "Rapier", "Fist Weapons")
+    if weapon not in allowed or plating != "Cradle Plating":
+        return ""
+    bonuses = kit.get("bonuses")
+    if not isinstance(bonuses, dict) or set(bonuses) != {"atk", "def", "res"} or any(type(v) is not int or v < 0 for v in bonuses.values()):
+        return ""
+    if not kit["active"]:
+        if any(bonuses.values()):
+            return ""
+        return f"Soulbound {weapon} · {plating} · Bound · Inactive"
+    if not all(bonuses.values()):
+        return ""
+    return f"Soulbound {weapon} · {plating} · Bound · ATK +{bonuses['atk']} / DEF +{bonuses['def']} / RES +{bonuses['res']}"
+
+
 class StoriesOSCApp:
     POLL_MS = 45
 
@@ -358,6 +382,7 @@ class StoriesOSCApp:
         ttk.Label(profile_card, text="Effective Combat Profile", style="CardTitle.TLabel").pack(anchor="w", pady=(0, 5))
         self.combat_stats_label = ttk.Label(profile_card, text="ATK —  DEF —  MAG —  RES —  SPD —  EVA —  VIT —", style="Muted.Card.TLabel", wraplength=500, justify="left")
         self.combat_stats_label.pack(anchor="w")
+        self.personal_armaments_label = ttk.Label(profile_card, text="", style="Muted.Card.TLabel", wraplength=500, justify="left")
         self.affinities_label = ttk.Label(profile_card, text="Affinities: waiting for Sam.py API 0.8.18", style="Muted.Card.TLabel", wraplength=500, justify="left")
         self.affinities_label.pack(anchor="w", pady=(3, 0))
         self.magicks_profile_label = ttk.Label(profile_card, text="Magicks: waiting for authoritative profile", style="Muted.Card.TLabel", wraplength=500, justify="left")
@@ -2070,6 +2095,13 @@ class StoriesOSCApp:
         affinities = profile.get("affinities") if isinstance(profile.get("affinities"), dict) else {}
         affinity_text = ", ".join(f"{name}: {relation.title()}" for name, relation in sorted(affinities.items())) or "None reported"
         self.affinities_label.configure(text=f"Affinities: {affinity_text}")
+        armaments = personal_armament_text(profile, player_mode=self.remote_state.get("profile_mode", "player") == "player")
+        self.personal_armaments_label.configure(text=armaments)
+        if armaments:
+            if not self.personal_armaments_label.winfo_manager():
+                self.personal_armaments_label.pack(anchor="w", pady=(3, 0), before=self.affinities_label)
+        elif self.personal_armaments_label.winfo_manager():
+            self.personal_armaments_label.pack_forget()
         magicks = profile.get("magicks") if isinstance(profile.get("magicks"), list) else []
         magick_names = [f"{row.get('name')} ({row.get('mp_cost', 0)} MP)" for row in magicks[:8] if isinstance(row, dict)]
         extra = f" +{len(magicks)-8} more" if len(magicks) > 8 else ""
