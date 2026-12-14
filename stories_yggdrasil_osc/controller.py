@@ -7,6 +7,7 @@ from collections.abc import Callable
 from typing import Any
 
 from .combat import CombatState
+from .contact_continuity import ContactContinuityGate
 from .models import EventResult, PendingHit, PendingStatus
 
 
@@ -60,6 +61,7 @@ class BridgeController:
         self._direct_input_by_name: dict[str, tuple[str, str | None]] = {}
         self._external_input_by_name: dict[str, tuple[str, str | None]] = {}
         self._last_bool_values: dict[str, bool] = {}
+        self._contact_continuity: ContactContinuityGate | None = None
         self._last_family_event_at: dict[str, float] = {}
         self._last_direct_action_value: dict[str, int] = {}
         self._pending_hits: list[tuple[float, int, PendingHit]] = []
@@ -179,6 +181,24 @@ class BridgeController:
             external[str(name)] = ("external_status", str(status).lower())
         self._external_input_by_name = external
 
+        # Experimental: independent continuous occupancy sensors required.
+        options = config.get("combat_authority", {}).get("continuous_overlap", {})
+        if not isinstance(options, dict):
+            options = {}
+        self._contact_continuity = None
+        if options.get("enabled") is True:
+            try:
+                self._contact_continuity = ContactContinuityGate(
+                    options.get("sensors", []),
+                    clearance_seconds=float(options.get("clearance_seconds", 0.12)),
+                    cooldown_seconds=float(options.get("local_cooldown_seconds", 1.0)),
+                )
+            except (TypeError, ValueError):
+                # Invalid opt-in must never silently fall back to legacy hits.
+                self._contact_continuity = ContactContinuityGate(
+                    ("SoY_ContactContinuityInvalidConfiguration",)
+                )
+
     @property
     def authoritative_sam_actions(self) -> bool:
         sam = self.config.get("sam", {})
@@ -213,6 +233,8 @@ class BridgeController:
         return "direct"
 
     def reset_edges(self) -> None:
+        if self._contact_continuity is not None:
+            self._contact_continuity.reset()
         self._last_bool_values.clear()
         self._last_family_event_at.clear()
         self._pending_hits.clear()
@@ -239,6 +261,11 @@ class BridgeController:
         if not address.startswith(prefix) or not values:
             return
         name = address[len(prefix):]
+
+        # Constant witness telemetry is not a hit or an identity assertion.
+        if self._contact_continuity is not None and name in self._contact_continuity.sensors:
+            self._contact_continuity.observe(name, _as_bool(values[0]), now=t)
+            return
 
         mode = self.configured_input_mode
 
@@ -565,6 +592,8 @@ class BridgeController:
 
     def tick(self, now: float | None = None) -> None:
         t = time.monotonic() if now is None else float(now)
+        if self._contact_continuity is not None:
+            self._contact_continuity.advance(now=t)
         for bus_name in ("spell", "technick", "item"):
             pending_attr = f"_{bus_name}_bus_pending_until"
             pending_until = float(getattr(self, pending_attr))
@@ -599,6 +628,16 @@ class BridgeController:
                     maximum_hp=snap["maximum_hp"],
                     reaction_code=self.REACTION_CODES["blocked"],
                     metadata={"hit_type": pending.hit_type, "source": pending.source},
+                )
+            elif self.authoritative_sam_actions and self._contact_continuity is not None and not self._contact_continuity.claim(now=t)[0]:
+                result = EventResult(
+                    False,
+                    "contact_overlap_hold",
+                    f"{pending.hit_type.title()} Contact withheld: independent physical release not confirmed.",
+                    hp_before=snap["current_hp"],
+                    hp_after=snap["current_hp"],
+                    maximum_hp=snap["maximum_hp"],
+                    metadata={"hit_type": pending.hit_type, "source": pending.source, "reason": "continuity_not_confirmed"},
                 )
             elif self.authoritative_sam_actions and t < self._authoritative_contact_iframe_until:
                 result = EventResult(
