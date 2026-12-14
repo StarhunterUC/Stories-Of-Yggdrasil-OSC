@@ -618,6 +618,16 @@ class BridgeController:
                     maximum_hp=snap["maximum_hp"],
                     metadata={"hit_type": pending.hit_type, "source": pending.source},
                 )
+            elif self.authoritative_sam_actions and self._contact_continuity is not None and not self._contact_continuity.claim(now=t)[0]:
+                result = EventResult(
+                    False,
+                    "contact_overlap_hold",
+                    f"{pending.hit_type.title()} Contact withheld: independent physical release not confirmed.",
+                    hp_before=snap["current_hp"],
+                    hp_after=snap["current_hp"],
+                    maximum_hp=snap["maximum_hp"],
+                    metadata={"hit_type": pending.hit_type, "source": pending.source, "reason": "continuity_not_confirmed"},
+                )
             elif blocked:
                 result = EventResult(
                     True,
@@ -628,16 +638,6 @@ class BridgeController:
                     maximum_hp=snap["maximum_hp"],
                     reaction_code=self.REACTION_CODES["blocked"],
                     metadata={"hit_type": pending.hit_type, "source": pending.source},
-                )
-            elif self.authoritative_sam_actions and self._contact_continuity is not None and not self._contact_continuity.claim(now=t)[0]:
-                result = EventResult(
-                    False,
-                    "contact_overlap_hold",
-                    f"{pending.hit_type.title()} Contact withheld: independent physical release not confirmed.",
-                    hp_before=snap["current_hp"],
-                    hp_after=snap["current_hp"],
-                    maximum_hp=snap["maximum_hp"],
-                    metadata={"hit_type": pending.hit_type, "source": pending.source, "reason": "continuity_not_confirmed"},
                 )
             elif self.authoritative_sam_actions and t < self._authoritative_contact_iframe_until:
                 result = EventResult(
