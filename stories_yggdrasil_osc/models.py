@@ -43,6 +43,7 @@ class PendingHit:
     source: str = "soy"
     source_enemy: bool = False
     external_health_owns_damage: bool = False
+    continuity_ticket: tuple[int, int] | None = None
 
 
 @dataclass(frozen=True)

@@ -43,10 +43,12 @@ class ContactContinuityGate:
         self.sensors = names
         self.clearance_seconds = float(clearance_seconds)
         self.cooldown_seconds = float(cooldown_seconds)
+        self.generation = 0
         self.reset()
 
     def reset(self) -> None:
         """An avatar switch/reconnect does NOT count as physical release."""
+        self.generation += 1
         self.levels: dict[str, bool | None] = {name: None for name in self.sensors}
         self.clear_since: float | None = None
         self.clear_confirmed = False
@@ -88,6 +90,17 @@ class ContactContinuityGate:
             and float(now) - self.clear_since >= self.clearance_seconds
         ):
             self.clear_confirmed = True
+
+    def ticket(self) -> tuple[int, int] | None:
+        if self.interval_armed and any(v is True for v in self.levels.values()):
+            return self.generation, self.interval_number
+        return None
+
+    def disarm(self) -> None:
+        """Require a genuine new clear/enter sequence after a lifecycle hold."""
+        self.interval_armed = False
+        self.clear_confirmed = False
+        self.clear_since = None
 
     def claim(self, *, now: float) -> tuple[bool, str]:
         """Consume one interval on the FIRST candidate (including a cooldown denial).

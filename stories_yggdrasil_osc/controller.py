@@ -116,6 +116,8 @@ class BridgeController:
         self.reconfigure(config)
 
     def reconfigure(self, config: dict[str, Any]) -> None:
+        if self._contact_continuity is not None or self._continuity_invalid:
+            self._pending_hits.clear()
         self.config = config
         self.parameters = config["parameters"]
         self._direct_input_by_name = {
@@ -475,6 +477,9 @@ class BridgeController:
 
         if kind == "combat_enabled":
             if self.state.combat_enabled != value:
+                if self._contact_continuity is not None:
+                    self._contact_continuity.disarm()
+                    self._pending_hits.clear()
                 self._emit(self.state.set_combat_enabled(value))
             # Echo an acknowledgement so the avatar and desktop converge even
             # after avatar changes or a dropped outbound packet.
@@ -631,7 +636,14 @@ class BridgeController:
         settle = max(0.04, float(block.get("hit_settle_seconds", 0.07))) if self.authoritative_sam_actions else (
             0.0 if hit_type == "critical" else max(0.0, float(block.get("hit_settle_seconds", 0.07)))
         )
+        ticket = None
+        if self.authoritative_sam_actions and source == "direct" and self._contact_continuity is not None:
+            gate = self._contact_continuity
+            if not self.state.combat_enabled or self.state.is_ko:
+                gate.disarm()
+            ticket = gate.ticket()
         pending = PendingHit(
+            continuity_ticket=ticket,
             hit_type=hit_type,
             due_at=t + settle,
             received_at=t,
@@ -678,7 +690,10 @@ class BridgeController:
     def tick(self, now: float | None = None) -> None:
         t = time.monotonic() if now is None else float(now)
         if self._contact_continuity is not None:
-            self._contact_continuity.advance(now=t)
+            if not self.state.combat_enabled or self.state.is_ko:
+                self._contact_continuity.disarm()
+            else:
+                self._contact_continuity.advance(now=t)
         for bus_name in ("spell", "technick", "item"):
             pending_attr = f"_{bus_name}_bus_pending_until"
             pending_until = float(getattr(self, pending_attr))
@@ -716,7 +731,11 @@ class BridgeController:
                 if self._continuity_invalid:
                     continuity_ok, continuity_reason = False, "invalid_witness_configuration"
                 elif self._contact_continuity is not None:
-                    continuity_ok, continuity_reason = self._contact_continuity.claim(now=t)
+                    gate = self._contact_continuity
+                    if pending.continuity_ticket is None or pending.continuity_ticket != gate.ticket():
+                        continuity_ok, continuity_reason = False, "stale_or_missing_contact_interval"
+                    else:
+                        continuity_ok, continuity_reason = gate.claim(now=t)
             if not continuity_ok:
                 result = EventResult(False, "contact_overlap_hold",
                     "Contact withheld: " + continuity_reason,

@@ -163,6 +163,48 @@ class ContinuityBridgeTests(unittest.TestCase):
         self.bridge.tick(2.4)
         self.assertFalse(any(x.event == "hit_contact" for x in self.events))
 
+    def test_old_queued_hit_cannot_claim_new_interval(self):
+        self.osc("SoY_ContactPresence0", False, 0)
+        self.bridge.tick(0.2)
+        self.osc("SoY_ContactPresence0", True, 1)
+        self.osc("SoY_HitAverage", True, 1.01)
+        self.osc("SoY_ContactPresence0", False, 1.02)
+        self.bridge.tick(1.04)
+        self.bridge._contact_continuity.advance(now=1.2)
+        self.osc("SoY_ContactPresence0", True, 1.21)
+        self.bridge.tick(1.3)
+        self.assertFalse(any(x.event == "hit_contact" for x in self.events))
+
+    def test_combat_toggle_invalidates_queued_hit(self):
+        self.osc("SoY_ContactPresence0", False, 0)
+        self.bridge.tick(0.2)
+        self.osc("SoY_ContactPresence0", True, 1)
+        self.osc("SoY_HitAverage", True, 1.01)
+        self.osc("SoY_CombatEnabled", False, 1.02)
+        self.osc("SoY_CombatEnabled", True, 1.03)
+        self.bridge.tick(1.2)
+        self.osc("SoY_HitAverage", False, 1.3)
+        self.osc("SoY_HitAverage", True, 2.0)
+        self.bridge.tick(2.2)
+        self.assertFalse(any(x.event == "hit_contact" for x in self.events))
+
+    def test_reset_edges_drops_queued_hit(self):
+        self.osc("SoY_ContactPresence0", False, 0)
+        self.bridge.tick(0.2)
+        self.osc("SoY_ContactPresence0", True, 1)
+        self.osc("SoY_HitAverage", True, 1.01)
+        self.bridge.reset_edges()
+        self.bridge.tick(1.2)
+        self.assertFalse(any(x.event == "hit_contact" for x in self.events))
+
+    def test_hit_before_witness_fails_closed(self):
+        self.osc("SoY_ContactPresence0", False, 0)
+        self.bridge.tick(0.2)
+        self.osc("SoY_HitAverage", True, 1)
+        self.osc("SoY_ContactPresence0", True, 1.01)
+        self.bridge.tick(1.2)
+        self.assertFalse(any(x.event == "hit_contact" for x in self.events))
+
     def test_default_off_preserves_current_hit_path(self):
         self.config["combat_authority"]["continuous_overlap"]["enabled"] = False
         self.bridge.reconfigure(self.config)
