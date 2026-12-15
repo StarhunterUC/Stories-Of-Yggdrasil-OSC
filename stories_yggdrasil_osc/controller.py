@@ -7,6 +7,7 @@ from collections.abc import Callable
 from typing import Any
 
 from .combat import CombatState
+from .contact_continuity import ContactContinuityGate
 from .models import EventResult, PendingHit, PendingStatus
 
 
@@ -60,6 +61,8 @@ class BridgeController:
         self._direct_input_by_name: dict[str, tuple[str, str | None]] = {}
         self._external_input_by_name: dict[str, tuple[str, str | None]] = {}
         self._last_bool_values: dict[str, bool] = {}
+        self._contact_continuity: ContactContinuityGate | None = None
+        self._continuity_invalid = False
         self._last_family_event_at: dict[str, float] = {}
         self._last_direct_action_value: dict[str, int] = {}
         self._pending_hits: list[tuple[float, int, PendingHit]] = []
@@ -202,6 +205,19 @@ class BridgeController:
         for status, name in (compat.get("status_parameters", {}) or {}).items():
             external[str(name)] = ("external_status", str(status).lower())
         self._external_input_by_name = external
+        # Explicit development opt-in; retain all existing Protocol 21 routes.
+        options = config.get("combat_authority", {}).get("continuous_overlap", {})
+        self._contact_continuity = None
+        self._continuity_invalid = False
+        if isinstance(options, dict) and options.get("enabled") is True:
+            try:
+                self._contact_continuity = ContactContinuityGate(
+                    options.get("sensors", []),
+                    clearance_seconds=float(options.get("clearance_seconds", 0.12)),
+                    cooldown_seconds=float(options.get("local_cooldown_seconds", 1.0)),
+                )
+            except (TypeError, ValueError):
+                self._continuity_invalid = True
 
     @property
     def authoritative_sam_actions(self) -> bool:
@@ -237,6 +253,8 @@ class BridgeController:
         return "direct"
 
     def reset_edges(self) -> None:
+        if self._contact_continuity is not None:
+            self._contact_continuity.reset()
         self._last_bool_values.clear()
         self._last_family_event_at.clear()
         self._pending_hits.clear()
@@ -264,6 +282,12 @@ class BridgeController:
         if not address.startswith(prefix) or not values:
             return
         name = address[len(prefix):]
+        if self._contact_continuity is not None and name in self._contact_continuity.sensors:
+            if isinstance(values[0], bool) or (isinstance(values[0], (int, float)) and values[0] in (0, 1)):
+                self._contact_continuity.observe(name, bool(values[0]), now=t)
+            else:
+                self._contact_continuity.reset()
+            return
 
         mode = self.configured_input_mode
 
@@ -653,6 +677,8 @@ class BridgeController:
 
     def tick(self, now: float | None = None) -> None:
         t = time.monotonic() if now is None else float(now)
+        if self._contact_continuity is not None:
+            self._contact_continuity.advance(now=t)
         for bus_name in ("spell", "technick", "item"):
             pending_attr = f"_{bus_name}_bus_pending_until"
             pending_until = float(getattr(self, pending_attr))
@@ -683,7 +709,24 @@ class BridgeController:
                 pending.hit_type == "critical" and critical_bypass
             )
             snap = self.state.snapshot(t)
-            if not snap["combat_enabled"]:
+            continuity_ok, continuity_reason = True, ""
+            # Only canonical physical hits use this experimental witness;
+            # legacy external senders have no independent presence tag.
+            if self.authoritative_sam_actions and pending.source == "direct":
+                if self._continuity_invalid:
+                    continuity_ok, continuity_reason = False, "invalid_witness_configuration"
+                elif self._contact_continuity is not None:
+                    continuity_ok, continuity_reason = self._contact_continuity.claim(now=t)
+            if not continuity_ok:
+                result = EventResult(False, "contact_overlap_hold",
+                    "Contact withheld: " + continuity_reason,
+                    hp_before=snap["current_hp"], hp_after=snap["current_hp"], maximum_hp=snap["maximum_hp"],
+                    metadata={"hit_type": pending.hit_type, "source": pending.source, "reason": continuity_reason})
+            elif self.authoritative_sam_actions and self._contact_continuity is not None and pending.source == "direct" and self.state.is_ko:
+                result = EventResult(False, "hit_ignored", "Contact withheld while KO.",
+                    hp_before=snap["current_hp"], hp_after=snap["current_hp"], maximum_hp=snap["maximum_hp"],
+                    metadata={"hit_type": pending.hit_type, "source": pending.source, "reason": "actor_ko"})
+            elif not snap["combat_enabled"]:
                 result = EventResult(
                     False,
                     "hit_ignored",
