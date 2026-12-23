@@ -7,5 +7,7 @@
   "api_recommended": "0.8.19",
   "unity_protocol": 21,
   "unity_npc_distribution": "0.5.12-qol.11",
-  "artifact_only_development": true
+  "artifact_only_development": false,
+  "experimental_prerelease": true,
+  "physical_vrchat_acceptance": "pending"
 }

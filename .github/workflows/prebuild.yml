@@ -9,6 +9,9 @@ on:
 permissions:
   contents: write
 
+env:
+  PYTHONUTF8: "1"
+
 jobs:
   windows-prebuild:
     runs-on: windows-latest
@@ -33,6 +36,8 @@ jobs:
         run: |
           $metadata = Get-Content "version.json" -Raw | ConvertFrom-Json
           $version = [string]$metadata.version
+          if ($env:GITHUB_REF -ne 'refs/heads/pre-build') { throw 'Publish only from the pre-build branch.' }
+          if ($metadata.artifact_only_development -eq $true) { throw 'Artifact-only build cannot be published.' }
           if ([string]$metadata.channel -ne "pre-build") {
             throw "version.json channel must be 'pre-build' on this branch."
           }
@@ -70,7 +75,11 @@ jobs:
             Copy-Item "contracts" (Join-Path $root "contracts") -Recurse -Force
           }
           $zip = "Stories_Of_Yggdrasil_OSC_Windows_$env:SOY_VERSION.zip"
+          if (Test-Path (Join-Path $root 'NPC_MODE_DEV_ONLY.marker')) { throw 'Private dev profile marker must not ship through updater.' }
+          if (Test-Path (Join-Path $root 'Launch-NPC-DEV-Test.cmd')) { throw 'Private dev launcher must not ship through updater.' }
           Compress-Archive -Path $root -DestinationPath $zip -Force
+          python -c "from pathlib import Path; from stories_yggdrasil_osc.update_manager import validate_update_archive; validate_update_archive(Path('$zip'), '$env:SOY_VERSION')"
+          if ($LASTEXITCODE -ne 0) { throw 'Updater archive validation failed.' }
           $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  $zip" | Set-Content "$zip.sha256" -Encoding ascii
 
