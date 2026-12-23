@@ -124,12 +124,14 @@ class CombatCatalog:
 def _enemy_source_from_row(row: dict[str, Any], *, configured_avatar_id: str = "") -> tuple[dict[str, Any] | None, str]:
     avatar_ids = [str(value).strip() for value in row.get("avatar_ids", []) if str(value).strip()]
     requested = _clean(configured_avatar_id)
-    if requested and requested in avatar_ids:
+    if requested:
+        if requested not in avatar_ids:
+            return None, "NPC avatar binding changed — refresh the catalog; no replacement was guessed."
         avatar_id = requested
-    elif avatar_ids:
+    elif len(set(avatar_ids)) == 1:
         avatar_id = avatar_ids[0]
     else:
-        return None, "The selected NPC has no bound Avatar ID in Sam.py."
+        return None, "NPC source requires one exact registered Avatar ID; missing or ambiguous binding."
     source = {
         "kind": "npc",
         "avatar_id": avatar_id,
@@ -170,32 +172,41 @@ def build_incoming_contact_event(
 
     if source_enemy:
         if use_hint and _case(hint.kind) == "npc":
-            if _clean(hint.avatar_id):
-                source = {"kind": "npc", "avatar_id": _clean(hint.avatar_id)}
-                if _clean(hint.enemy_name):
-                    source["enemy_name"] = _clean(hint.enemy_name)
-                metadata["identity_source"] = hint.source or "external_hint"
-            elif _clean(hint.enemy_name):
-                row = catalog.enemy(hint.enemy_name)
-                if not row:
-                    return None, f"NPC source hint '{hint.enemy_name}' is not in the current combat catalog.", metadata
-                source, reason = _enemy_source_from_row(row)
-                if source is None:
-                    return None, reason, metadata
-                metadata["identity_source"] = hint.source or "external_hint"
-            else:
-                return None, "NPC Contact was received without a usable NPC identity hint.", metadata
+            avatar_id = _clean(hint.avatar_id)
+            if not avatar_id:
+                metadata["reason_code"] = "npc_identity_missing"
+                return None, "NPC Contact held — exact source Avatar ID is missing.", metadata
+            matches = [row for row in catalog.enemies if avatar_id in {_clean(v) for v in row.get("avatar_ids", [])}]
+            if len(matches) != 1:
+                metadata["reason_code"] = "npc_binding_ambiguous" if matches else "npc_unregistered"
+                return None, "NPC Contact held — source Avatar ID is unregistered or ambiguous in Sam.py.", metadata
+            row = matches[0]
+            if _clean(hint.enemy_name) and _case(hint.enemy_name) not in {_case(row.get("name")), _case(row.get("key"))}:
+                metadata["reason_code"] = "npc_identity_conflict"
+                return None, "NPC Contact held — enemy name conflicts with Avatar ID binding.", metadata
+            source, reason = _enemy_source_from_row(row, configured_avatar_id=avatar_id)
+            if source is None:
+                metadata["reason_code"] = "npc_binding_invalid"
+                return None, reason, metadata
+            metadata["identity_source"] = hint.source or "external_hint"
         else:
             selected = _clean(cfg.get("incoming_npc_enemy_name"))
             if not selected:
-                return None, "NPC Contact is unattributed. Select an Incoming NPC Source or provide a verified source hint.", metadata
+                metadata["reason_code"] = "npc_identity_missing"
+                return None, "NPC Contact held — no source Avatar ID. Select a mapped NPC only in a controlled single-source scene, or provide a current identity hint.", metadata
             row = catalog.enemy(selected)
             if not row:
-                return None, f"Selected Incoming NPC Source '{selected}' is not in the current combat catalog.", metadata
+                metadata["reason_code"] = "npc_unregistered"
+                return None, "Selected NPC is not in the current combat catalog.", metadata
             source, reason = _enemy_source_from_row(row, configured_avatar_id=_clean(cfg.get("incoming_npc_avatar_id")))
             if source is None:
+                metadata["reason_code"] = "npc_binding_invalid"
                 return None, reason, metadata
-            metadata["identity_source"] = "selected_catalog_npc"
+            matches = [r for r in catalog.enemies if source["avatar_id"] in {_clean(v) for v in r.get("avatar_ids", [])}]
+            if len(matches) != 1:
+                metadata["reason_code"] = "npc_binding_ambiguous"
+                return None, "NPC Contact held — selected Avatar ID is not uniquely mapped.", metadata
+            metadata["identity_source"] = "selected_catalog_npc"  # manual scene attribution, not physical identity proof
     else:
         if use_hint and _case(hint.kind) == "player" and (_clean(hint.vrchat_user_id) or _clean(hint.avatar_id)):
             source = {"kind": "player"}
@@ -236,3 +247,20 @@ def build_incoming_contact_event(
     if element:
         payload["action"]["element"] = element
     return payload, "", metadata
+
+
+def classify_incoming_contact(*, source_enemy: bool, canonical: bool, npc_intent: bool, hint_kind: str, npc_selected: bool, protocol: int) -> tuple[str, str]:
+    """Separate routing intent from identity. A boolean Contact cannot identify its sender."""
+    if hint_kind not in {"", "npc", "player"}:
+        return "hold", "npc_identity_conflict"
+    if (source_enemy or npc_intent) and hint_kind == "player":
+        return "hold", "npc_identity_conflict"
+    if npc_intent or source_enemy or hint_kind == "npc":
+        return "npc", ""
+    if npc_selected and hint_kind != "player":
+        return "hold", "npc_alignment_missing"
+    if canonical and protocol == 21:
+        return "pair", ""
+    if hint_kind == "player":
+        return "player", ""
+    return "hold", "source_unclassified"
