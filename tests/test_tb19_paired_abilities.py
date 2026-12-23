@@ -33,6 +33,7 @@ class ContactEdgeTests(unittest.TestCase):
 class AppAbilityRoutingTests(unittest.TestCase):
     def setUp(self):
         self.app = StoriesOSCApp.__new__(StoriesOSCApp)
+        self.app.controller = NS(telemetry={"avatar_npc_mode": False})
         self.app.config = {"combat_authority":{"enabled":True,"tb19_experimental_paired_contacts":True}}
         self.app.remote_state = {
             "osc_release":{"protocol":21,"handshake_revision":11},

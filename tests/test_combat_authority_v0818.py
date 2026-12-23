@@ -112,6 +112,8 @@ def test_unattributed_player_contact_is_refused_instead_of_guessed():
 
 
 def test_fresh_identity_hint_overrides_manual_source_and_expires():
+    catalog = _catalog()
+    catalog.enemies.append({"key": "hinted_enemy", "name": "Hinted Enemy", "avatar_ids": ["avtr-hinted"]})
     hint = CombatSourceHint(
         kind="npc",
         avatar_id="avtr-hinted",
@@ -123,7 +125,7 @@ def test_fresh_identity_hint_overrides_manual_source_and_expires():
         event_id="evt-4",
         tier="critical",
         source_enemy=True,
-        catalog=_catalog(),
+        catalog=catalog,
         authority_config={"incoming_npc_enemy_name": "Malboro King", "source_hint_ttl_seconds": 2.0},
         hint=hint,
         now=11.0,
@@ -136,7 +138,7 @@ def test_fresh_identity_hint_overrides_manual_source_and_expires():
         event_id="evt-5",
         tier="critical",
         source_enemy=True,
-        catalog=_catalog(),
+        catalog=catalog,
         authority_config={"incoming_npc_enemy_name": "Malboro King", "source_hint_ttl_seconds": 2.0},
         hint=hint,
         now=13.1,
@@ -144,6 +146,18 @@ def test_fresh_identity_hint_overrides_manual_source_and_expires():
     assert reason2 == ""
     assert payload2["source"]["avatar_id"] == "avtr-malboro"
     assert metadata2["identity_source"] == "selected_catalog_npc"
+
+
+def test_fresh_unregistered_identity_hint_does_not_fall_back():
+    hint = CombatSourceHint(kind="npc", avatar_id="avtr-unknown", enemy_name="Hinted Enemy", received_at=10.0)
+    payload, reason, metadata = build_incoming_contact_event(
+        event_id="evt-unknown", tier="critical", source_enemy=True, catalog=_catalog(),
+        authority_config={"incoming_npc_enemy_name": "Malboro King"},
+        hint=hint, now=11.0,
+    )
+    assert payload is None
+    assert metadata["reason_code"] == "npc_unregistered"
+    assert "unregistered" in reason.casefold()
 
 
 def test_sam_client_combat_event_keeps_same_id_across_transient_retry(monkeypatch):
