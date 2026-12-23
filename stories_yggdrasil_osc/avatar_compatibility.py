@@ -238,6 +238,12 @@ class UnityAvatarCompatibility:
         )
 
     @property
+    def supports_npc_contact_intent(self) -> bool:
+        tb = _as_int(self.values.get("tb", 0))
+        rev = _as_int(self.values.get("tb_revision", 0))
+        return bool(self.supports_isolated_native_hits and (tb > 19 or (tb == 19 and rev >= 4)))
+
+    @property
     def status(self) -> str:
         protocol = self.protocol
         if protocol is not None and protocol > MAX_UNITY_PROTOCOL:
@@ -327,3 +333,4 @@ class UnityAvatarCompatibility:
             f"Unity compatibility: {status_labels.get(self.status, self.status)}",
             f"TB19 paired contact feature: {'observed' if self.paired_feature_ready() else 'not verified'}",
         ]
+

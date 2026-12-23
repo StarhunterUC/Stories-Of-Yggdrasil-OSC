@@ -102,11 +102,11 @@ def test_canonical_friendly_contact_is_not_reclassified_as_npc():
     assert app._submit_authoritative_contact(result) is True
     assert not app.sam_client.events
     assert app.combat_last_result["registered"] is False
-    assert "Player Contact is unattributed" in app.combat_last_result["message"]
+    assert app.combat_last_result["reason_code"] == "source_unclassified"
     assert "NPC Contact is unattributed" not in app.combat_last_result["message"]
 
 
-def test_external_unclassified_contact_keeps_enemy_fallback():
+def test_external_unclassified_contact_fails_closed():
     app = _contact_app()
     result = EventResult(
         True,
@@ -120,7 +120,7 @@ def test_external_unclassified_contact_keeps_enemy_fallback():
 
     assert app._submit_authoritative_contact(result) is True
     assert not app.sam_client.events
-    assert "NPC Contact is unattributed" in app.combat_last_result["message"]
+    assert app.combat_last_result["reason_code"] == "source_unclassified"
 
 
 def test_enable_npc_mode_commits_runtime_switch_without_attacker(monkeypatch):
@@ -184,4 +184,4 @@ def test_protocol20_external_source_is_not_treated_as_canonical_friendly():
 
     assert app._submit_authoritative_contact(result) is True
     assert not app.sam_client.events
-    assert "NPC Contact is unattributed" in app.combat_last_result["message"]
+    assert app.combat_last_result["reason_code"] == "source_unclassified"

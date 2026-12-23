@@ -21,6 +21,7 @@ from .combat_authority import (
     CombatCatalog,
     CombatSourceHint,
     build_incoming_contact_event,
+    classify_incoming_contact,
     new_event_id,
 )
 from .config import get_app_data_dir, get_log_path, load_config, load_runtime_state, save_config, save_runtime_state
@@ -655,14 +656,10 @@ class StoriesOSCApp:
         ).grid(row=1, column=0, columnspan=4, sticky="w", padx=20, pady=(0, 8))
         self.vrchat_user_id_var = tk.StringVar(value=str(identity.get("user_id") or ""))
         self.vrchat_display_name_var = tk.StringVar(value=str(identity.get("display_name") or ""))
-        self.unclassified_enemy_var = tk.BooleanVar(value=bool(combat_authority.get("unclassified_contacts_are_enemy", True)))
+        # Unknown source contacts never fall back to an arbitrary NPC profile.
         self._entry(identity_card, 2, "VRChat User ID", self.vrchat_user_id_var, col=0)
         self._entry(identity_card, 2, "VRChat display name", self.vrchat_display_name_var, col=2)
-        ttk.Checkbutton(
-            identity_card,
-            text="Treat an unclassified damaging model as Enemy when no verified PvP source is present",
-            variable=self.unclassified_enemy_var,
-        ).grid(row=3, column=0, columnspan=4, sticky="w", padx=20, pady=(5, 16))
+        ttk.Label(identity_card, text="Unknown Contacts are held. Incoming NPC Source is a manual single-NPC scene selection, not physical sender verification. Clear it before Player PvP.", style="Muted.Card.TLabel", wraplength=900, justify="left").grid(row=3, column=0, columnspan=4, sticky="w", padx=20, pady=(5, 16))
         for col in (1, 3):
             identity_card.columnconfigure(col, weight=1)
 
@@ -778,6 +775,9 @@ class StoriesOSCApp:
         edges = getattr(self, "_paired_ability_edges", None)
         if edges is not None:
             edges.reset()
+        hint = getattr(self, "combat_source_hint", None)
+        if hint is not None:
+            hint.clear()
 
     def _handle_osc_event(self, event: OSCEvent) -> None:
         if event.kind == "system":
@@ -843,6 +843,12 @@ class StoriesOSCApp:
                 if not self.avatar_compatibility.compatible:
                     if self.avatar_compatibility.block_notice_due(parameter_name):
                         self._append_activity("UPDATE", self.avatar_compatibility.block_reason())
+                    return
+
+            if parameter_name in {"SoY_IsNPC", "SoY_NpcHitWeak", "SoY_NpcHitAverage", "SoY_NpcHitStrong", "SoY_NpcHitCritical"}:
+                if not self.avatar_compatibility.supports_npc_contact_intent:
+                    if self.avatar_compatibility.block_notice_due(parameter_name):
+                        self._append_activity("UPDATE", "NPC Mode requires a verified TB19.4+ Protocol 21 avatar marker.")
                     return
 
         self.controller.handle_osc(event.address, event.values, event.received_at_monotonic)
@@ -915,6 +921,9 @@ class StoriesOSCApp:
         )
 
     def _submit_helpful_item_touch(self, result: EventResult) -> bool:
+        if getattr(self.controller, "telemetry", {}).get("avatar_npc_mode", False):
+            self._append_activity("ITEM HOLD", "Avatar NPC Mode supports melee only; no player item use submitted.")
+            return True
         item_id = int(result.metadata.get("item_id", 0) or 0)
         if not is_physical_helpful_item(item_id):
             return False
@@ -1018,6 +1027,10 @@ class StoriesOSCApp:
                 vrc_trigger=is_vrc_trigger,
             )
         elif result.accepted and result.event == "telemetry":
+            if "avatar_npc_mode" in result.metadata:
+                self._invalidate_contact_context()
+                self._append_activity("COMBAT", "Avatar NPC intent " + ("enabled (melee only)" if result.metadata["avatar_npc_mode"] else "disabled"))
+                return
             if "enemy_mode" in result.metadata:
                 value = bool(result.metadata.get("enemy_mode"))
                 self.enemy_mode_pending_value = value
@@ -1104,6 +1117,9 @@ class StoriesOSCApp:
             return
         # A KO target must still be able to receive Raise/Arise contacts.
         # Caster checks here are only a local precaution; Sam.py checks every effect.
+        if direction == "attempt" and getattr(self.controller, "telemetry", {}).get("avatar_npc_mode", False):
+            self._append_activity("COMBAT HOLD", "NPC Mode does not submit Player paired abilities.")
+            return
         if direction == "attempt" and getattr(self.state, "is_ko", False):
             self._append_activity("COMBAT HOLD", f"Paired {tier}: caster is KO.")
             return
@@ -1155,6 +1171,9 @@ class StoriesOSCApp:
         return True
 
     def _submit_pvp_attack_attempt(self, result: EventResult) -> bool:
+        if getattr(self.controller, "telemetry", {}).get("avatar_npc_mode", False):
+            self._append_activity("COMBAT HOLD", "Player attack attempt held: avatar NPC Mode active.")
+            return True
         if SessionAuthority.from_state(getattr(self, "remote_state", {})).mixed:
             return self._submit_mixed_melee(result, receipt=False)
         if self.avatar_compatibility.protocol != 21:
@@ -1190,148 +1209,84 @@ class StoriesOSCApp:
         )
         return True
 
-    def _submit_authoritative_contact(self, result: EventResult) -> bool:
-        """Route an incoming Player-target Contact to Sam.py combat authority.
+    def _report_source_hold(self, reason_code: str, message: str, tier: str) -> bool:
+        self._consume_hit_telemetry()
+        self.combat_source_hint.clear()
+        event_id = new_event_id("sourcehold")
+        self.combat_last_result = {"ok": True, "registered": False, "event_id": event_id,
+                                   "reason_code": reason_code, "message": message}
+        self._append_activity("COMBAT HOLD", message)
+        # Only use the new diagnostic-only kind when the authenticated server
+        # explicitly advertises it. Older servers default unknown kinds to Player.
+        if self.combat_catalog.capabilities.get("npc_source_diagnostics_r1") is True:
+            self.sam_client.combat_event({"event_id": event_id,
+                "source": {"kind": "unresolved", "reason_code": reason_code},
+                "target": {"kind": "player"}, "action": {"kind": "physical", "tier": tier}})
+        return True
 
-        Protocol 21 canonical Player Contacts use the authenticated attempt /
-        receipt handshake. NPC Mode remains on the existing verified target-reported path because
-        the v0.8.18 Player→NPC endpoint is attacker-reported.  Replacing that
-        path here would make current NPC receivers unable to identify the real
-        attacker and would be a regression.
-        """
+    def _submit_authoritative_contact(self, result: EventResult) -> bool:
+        """Native NPC intent never enters the player pairing or legacy fallback."""
+        npc_intent = bool(result.metadata.get("npc_intent", False))
+        if npc_intent and (SessionAuthority.from_state(getattr(self, "remote_state", {})).mixed
+                or bool(self.config.get("npc_mode", {}).get("enabled", False))):
+            return self._report_source_hold("source_unclassified", "NPC Contact held — explicit NPC melee cannot enter a mixed or NPC-target Player receipt path.", str(result.metadata.get("hit_type") or "average"))
         if SessionAuthority.from_state(getattr(self, "remote_state", {})).mixed:
+            # Existing staff-scoped mixed sessions use their own authenticated
+            # paired runtime. Do not inject manually attributed NPC damage here.
             return self._submit_mixed_melee(result, receipt=True)
         npc_cfg = self.config.get("npc_mode", {})
         if bool(npc_cfg.get("enabled", False)):
-            return False
-        if not self._combat_endpoint_ready():
-            return False
-
+            return False  # existing NPC-target authoritative runtime sync
         authority = self.config.setdefault("combat_authority", {})
+        hint = self.combat_source_hint
+        hint_kind = str(hint.kind or "").strip().casefold() if hint.active(
+            ttl_seconds=float(authority.get("source_hint_ttl_seconds", 2.0) or 2.0)) else ""
         source_enemy = bool(result.metadata.get("source_enemy", False))
-        external_damage_source = bool(result.metadata.get("external_damage_source", False))
-        hint_kind = str(self.combat_source_hint.kind or "").strip().casefold()
-        if self.combat_source_hint.active(
-            ttl_seconds=float(authority.get("source_hint_ttl_seconds", 2.0) or 2.0)
-        ):
-            if hint_kind == "npc":
-                source_enemy = True
-            elif hint_kind == "player":
-                source_enemy = False
-
-        # Existing generic model Contacts can arrive without an explicit Enemy
-        # alignment pulse. Only truly external/unclassified contacts may fall
-        # back to Enemy. A canonical SoY Contact with no Enemy pulse is an
-        # explicit Friendly/Player-side contact and must never be silently
-        # reclassified as an NPC merely because a PvP identity was not selected.
         contact_source = str(result.metadata.get("source") or "").strip().casefold()
-        # On TB18.2+ native tiers are physically separated from generic
-        # Sword/Weapon/Hands compatibility aliases. Their alignment pulse is
-        # not valid evidence to demote a genuine canonical native hit.
-        isolated_native = bool(
-            getattr(self.controller, "prefer_native_protocol21_hits", False)
-        )
-        canonical_soy_contact = (
-            contact_source == "direct" and (isolated_native or not external_damage_source)
-        )
-        # Protocol 21: canonical Player-side Stories Contacts no longer require
-        # the manual PvP Source selector. The target submits an authenticated
-        # hit receipt; Sam.py pairs it with exactly one attacker-side attempt.
-        avatar_protocol = int(getattr(getattr(self, "avatar_compatibility", None), "protocol", 20) or 20)
-        if (
-            avatar_protocol == 21
-            and canonical_soy_contact
-            and not source_enemy
-        ):
-            tier = str(result.metadata.get("hit_type") or "average").strip().lower()
-            if tier not in {"weak", "average", "strong", "critical"}:
-                tier = "average"
+        external = bool(result.metadata.get("external_damage_source", False))
+        canonical = contact_source == "direct" and (bool(getattr(self.controller, "prefer_native_protocol21_hits", False)) or not external)
+        protocol = int(getattr(getattr(self, "avatar_compatibility", None), "protocol", 20) or 20)
+        tier = str(result.metadata.get("hit_type") or "average").strip().lower()
+        if tier not in {"weak", "average", "strong", "critical"}:
+            return self._report_source_hold("source_unclassified", "Contact held — invalid hit tier.", "average")
+        route, reason = classify_incoming_contact(source_enemy=source_enemy, canonical=canonical,
+            npc_intent=npc_intent, hint_kind=hint_kind,
+            npc_selected=bool(str(authority.get("incoming_npc_enemy_name") or "").strip()), protocol=protocol)
+        if not self._combat_endpoint_ready():
+            return self._report_source_hold("source_authority_unavailable", "Contact held — combat identity catalog unavailable; no legacy damage fallback.", tier)
+        if route == "hold":
+            messages = {
+                "npc_alignment_missing": "NPC Contact held — expected NPC source but no Enemy/NPC alignment was observed. No PvP receipt was sent.",
+                "npc_identity_conflict": "Contact held — conflicting NPC/Player source indications.",
+                "source_unclassified": "Contact held — unknown source; no registered NPC or verified Player identity.",
+            }
+            return self._report_source_hold(reason, messages[reason], tier)
+        if route == "pair":
             event_id = new_event_id("pvpreceipt")
             self._consume_hit_telemetry()
-            self.combat_pending_events[event_id] = {
-                "submitted_at": time.monotonic(),
-                "tier": tier,
-                "metadata": {
-                    "source_mode": "protocol21_handshake",
-                    "target_linked": True,
-                },
-                "payload": {"event_id": event_id, "tier": tier},
-            }
+            hint.clear()
+            self.combat_pending_events[event_id] = {"submitted_at": time.monotonic(), "tier": tier,
+                "metadata": {"source_mode": "protocol21_handshake", "target_linked": True},
+                "payload": {"event_id": event_id, "tier": tier}}
             self.sam_client.pvp_hit_receipt(tier, event_id)
-            self._append_activity(
-                "COMBAT",
-                f"{tier.title()} Player Contact received — resolving source identity as {event_id}.",
-            )
+            self._append_activity("COMBAT", f"{tier.title()} Player-side Contact — awaiting authenticated match as {event_id}.")
             return True
-
-        if (
-            not source_enemy
-            and not canonical_soy_contact
-            and bool(authority.get("unclassified_contacts_are_enemy", True))
-        ):
-            selected_player = bool(
-                str(authority.get("pvp_source_vrchat_user_id") or "").strip()
-                or str(authority.get("pvp_source_avatar_id") or "").strip()
-            )
-            fresh_player_hint = (
-                self.combat_source_hint.active(
-                    ttl_seconds=float(authority.get("source_hint_ttl_seconds", 2.0) or 2.0)
-                )
-                and hint_kind == "player"
-            )
-            if not selected_player and not fresh_player_hint:
-                source_enemy = True
-
+        if npc_intent and hint_kind != "npc":
+            return self._report_source_hold("npc_identity_missing", "NPC melee held — the NPC tier is not a source identity; current exact NPC Avatar ID is required.", tier)
         event_id = new_event_id("contact")
-        payload, reason, metadata = build_incoming_contact_event(
-            event_id=event_id,
-            tier=str(result.metadata.get("hit_type") or "average"),
-            source_enemy=source_enemy,
-            catalog=self.combat_catalog,
-            authority_config=authority,
-            hint=self.combat_source_hint,
-        )
-        # Whether submitted or held, never allow the same Contact to fall
-        # through later as stale legacy /sync telemetry.
-        self._consume_hit_telemetry()
+        payload, message, metadata = build_incoming_contact_event(event_id=event_id, tier=tier,
+            source_enemy=route == "npc", catalog=self.combat_catalog, authority_config=authority, hint=hint)
         if payload is None:
-            # A Protocol 21 attack parameter can coexist with legacy/external
-            # receivers on the same avatar. Show which path reached the Desktop
-            # rather than falsely implying that an automatic receipt was sent.
-            if avatar_protocol == 21 and not source_enemy:
-                reason = (
-                    f"{reason} [Contact path: {contact_source or 'unknown'}; "
-                    f"external={external_damage_source}. Canonical SoY hit "
-                    "receiver is required for automatic PvP attribution.]"
-                )
-            elif avatar_protocol != 21 and not source_enemy:
-                reason = (
-                    f"{reason} [Avatar Protocol {avatar_protocol}; "
-                    "automatic receipts require a verified Protocol 21 marker.]"
-                )
-            self._append_activity("COMBAT HOLD", reason)
-            self.combat_last_result = {
-                "ok": False,
-                "registered": False,
-                "event_id": event_id,
-                "message": reason,
-                "metadata": metadata,
-            }
-            return True
-
-        self.combat_pending_events[event_id] = {
-            "submitted_at": time.monotonic(),
-            "tier": str(result.metadata.get("hit_type") or "average"),
-            "metadata": metadata,
-            "payload": payload,
-        }
-        # A hint describes one short-lived Contact context.  Consume it after
-        # the event is constructed so a later unrelated hit cannot inherit it.
-        self.combat_source_hint.clear()
+            return self._report_source_hold(str(metadata.get("reason_code") or "source_unclassified"), message, tier)
+        self._consume_hit_telemetry()
+        hint.clear()
+        self.combat_pending_events[event_id] = {"submitted_at": time.monotonic(), "tier": tier, "metadata": metadata, "payload": payload}
         self.sam_client.combat_event(payload)
-        source = payload.get("source") if isinstance(payload.get("source"), dict) else {}
-        label = str(source.get("enemy_name") or source.get("vrchat_user_id") or source.get("avatar_id") or source.get("kind") or "source")
-        self._append_activity("COMBAT", f"Submitted {payload['action']['tier']} Contact from {label} as {event_id}.")
+        if route == "npc":
+            how = "manual single-source scene" if metadata.get("identity_source") == "selected_catalog_npc" else "current source hint"
+            self._append_activity("COMBAT", f"Mapped NPC Contact ({how}) from {payload['source'].get('enemy_name', 'NPC')} — awaiting Sam.py authority as {event_id}.")
+        else:
+            self._append_activity("COMBAT", f"Attributed Player Contact — awaiting Sam.py authority as {event_id}.")
         return True
 
     # ------------------------------------------------------------------
@@ -1590,7 +1545,7 @@ class StoriesOSCApp:
                 self.sam_status_label.configure(text=f"Combat authority error: {event.message}", foreground=THEME["yellow"])
                 return
             if event.kind == "combat_catalog":
-                self._append_activity("COMBAT", f"Combat catalog unavailable; legacy Contact sync remains active. {event.message}")
+                self._append_activity("COMBAT HOLD", f"Combat catalog unavailable; incoming Player-target Contacts held. {event.message}")
                 return
             if event.kind in {"sync", "sync_latest"}:
                 self.sam_sync_inflight = False
@@ -1844,9 +1799,8 @@ class StoriesOSCApp:
         authority = self.config.get("combat_authority", {})
         npc = str(authority.get("incoming_npc_enemy_name") or "").strip() or "not selected"
         pvp = str(authority.get("pvp_source_label") or "").strip() or "not selected"
-        mode = "Enemy" if bool(authority.get("unclassified_contacts_are_enemy", True)) else "Unattributed"
         self.combat_attribution_status_label.configure(
-            text=f"Incoming NPC source: {npc} • PvP source: {pvp} • Unclassified damaging models default to: {mode}."
+            text=f"Manual NPC scene: {npc} • PvP source: {pvp} • Unknown Contacts: held, no guessed damage."
         )
 
     @staticmethod
@@ -2307,7 +2261,7 @@ class StoriesOSCApp:
             identity_cfg["user_id"] = str(self.vrchat_user_id_var.get()).strip()
             identity_cfg["display_name"] = str(self.vrchat_display_name_var.get()).strip()
             authority_cfg = self.config.setdefault("combat_authority", {})
-            authority_cfg["unclassified_contacts_are_enemy"] = bool(self.unclassified_enemy_var.get())
+            authority_cfg["unclassified_contacts_are_enemy"] = False
             npc_cfg = self.config.setdefault("npc_mode", {})
             npc_enabled = bool(self.npc_mode_var.get())
             npc_name = str(self.npc_enemy_var.get()).strip()
@@ -2344,7 +2298,7 @@ class StoriesOSCApp:
                 authority_cfg["incoming_npc_enemy_name"] = selected_npc
                 row = self.combat_catalog.enemy(selected_npc) if selected_npc else None
                 avatar_ids = [str(value).strip() for value in (row or {}).get("avatar_ids", []) if str(value).strip()]
-                authority_cfg["incoming_npc_avatar_id"] = avatar_ids[0] if avatar_ids else ""
+                authority_cfg["incoming_npc_avatar_id"] = avatar_ids[0] if len(set(avatar_ids)) == 1 else ""
             if hasattr(self, "combat_pvp_source_var"):
                 selected_player = str(self.combat_pvp_source_var.get() or "").strip()
                 authority_cfg["pvp_source_label"] = selected_player

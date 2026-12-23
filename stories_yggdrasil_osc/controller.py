@@ -94,6 +94,7 @@ class BridgeController:
         self.prefer_native_protocol21_hits = False
         self.telemetry: dict[str, Any] = {
             "enemy_mode": False,
+            "avatar_npc_mode": False,
             # Direct Int parameters are local menu actions from this avatar.
             # Binary Contact buses are incoming effects received by this avatar.
             "spell_cast_type": 0,
@@ -127,6 +128,11 @@ class BridgeController:
             self.parameters["hit_average"]: ("hit", "average"),
             self.parameters["hit_strong"]: ("hit", "strong"),
             self.parameters["hit_critical"]: ("hit", "critical"),
+            self.parameters.get("avatar_npc_mode", "SoY_IsNPC"): ("telemetry_bool", "avatar_npc_mode"),
+            self.parameters.get("npc_hit_weak", "SoY_NpcHitWeak"): ("hit_npc", "weak"),
+            self.parameters.get("npc_hit_average", "SoY_NpcHitAverage"): ("hit_npc", "average"),
+            self.parameters.get("npc_hit_strong", "SoY_NpcHitStrong"): ("hit_npc", "strong"),
+            self.parameters.get("npc_hit_critical", "SoY_NpcHitCritical"): ("hit_npc", "critical"),
             self.parameters.get("external_hit_weak", "SoY_ExternalHitWeak"): ("hit_external", "weak"),
             self.parameters.get("external_hit_average", "SoY_ExternalHitAverage"): ("hit_external", "average"),
             self.parameters["hit_blocked"]: ("block", None),
@@ -258,6 +264,7 @@ class BridgeController:
         if self._contact_continuity is not None:
             self._contact_continuity.reset()
         self._last_bool_values.clear()
+        self.telemetry["avatar_npc_mode"] = False
         self._last_family_event_at.clear()
         self._pending_hits.clear()
         self._pending_statuses.clear()
@@ -305,7 +312,7 @@ class BridgeController:
             "technick_bus_active", "technick_bus_bit",
             "item_bus_active", "item_bus_bit",
             "help_item_bus_active", "help_item_bus_bit", "helpful_item_touch",
-            "pvp_attack_attempt", "hit_external",
+            "pvp_attack_attempt", "hit_external", "hit_npc",
         }
         if direct_entry is not None and direct_entry[0] in always_direct_kinds:
             self._handle_input(name, direct_entry, values[0], t, source="direct")
@@ -448,6 +455,8 @@ class BridgeController:
             return
 
         if kind == "pvp_attack_attempt":
+            if self.telemetry.get("avatar_npc_mode", False):
+                return
             if value and not previous:
                 snap = self.state.snapshot(now)
                 self._emit(EventResult(
@@ -508,6 +517,18 @@ class BridgeController:
                     self._send_reaction(self.REACTION_CODES["blocked"], blocked=True)
             return
 
+        if kind == "hit_npc" and detail:
+            # NPC tier packets carry intent atomically, not identity. No offline
+            # damage: the same shared Contact i-frame/authority path owns them.
+            if not self.authoritative_sam_actions:
+                snap = self.state.snapshot(now)
+                self._emit(EventResult(False, "hit_ignored", "NPC Contact held: Sam authority unavailable.",
+                    hp_before=snap["current_hp"], hp_after=snap["current_hp"], maximum_hp=snap["maximum_hp"],
+                    metadata={"hit_type": detail, "source": "npc", "npc_intent": True}))
+                return
+            self.queue_hit(detail, now=now, source="npc")
+            return
+
         if kind in {"hit", "hit_external"} and detail:
             if kind == "hit_external":
                 source = "external"
@@ -542,6 +563,13 @@ class BridgeController:
         }
         direct_fields = {"spell_cast_type", "technick_use_type", "item_use_type"}
         numeric_value = int(value or 0) if detail in action_fields else 0
+
+        if detail in direct_fields and numeric_value > 0 and self.telemetry.get("avatar_npc_mode", False):
+            self.telemetry[detail] = 0
+            self._last_direct_action_value[detail] = numeric_value
+            parameter_key = {"spell_cast_type": "spell_type", "technick_use_type": "technick_type", "item_use_type": "item_type"}[detail]
+            self.send_parameter(self.parameters[parameter_key], 0)
+            return
 
         if detail in {"spell_cast_type", "technick_use_type"} and numeric_value > 0 and self.state.is_ko:
             self._last_direct_action_value[detail] = numeric_value
@@ -637,7 +665,7 @@ class BridgeController:
             0.0 if hit_type == "critical" else max(0.0, float(block.get("hit_settle_seconds", 0.07)))
         )
         ticket = None
-        if self.authoritative_sam_actions and source == "direct" and self._contact_continuity is not None:
+        if self.authoritative_sam_actions and source in {"direct", "npc"} and self._contact_continuity is not None:
             gate = self._contact_continuity
             if not self.state.combat_enabled or self.state.is_ko:
                 gate.disarm()
@@ -727,7 +755,7 @@ class BridgeController:
             continuity_ok, continuity_reason = True, ""
             # Only canonical physical hits use this experimental witness;
             # legacy external senders have no independent presence tag.
-            if self.authoritative_sam_actions and pending.source == "direct":
+            if self.authoritative_sam_actions and pending.source in {"direct", "npc"}:
                 if self._continuity_invalid:
                     continuity_ok, continuity_reason = False, "invalid_witness_configuration"
                 elif self._contact_continuity is not None:
@@ -741,7 +769,7 @@ class BridgeController:
                     "Contact withheld: " + continuity_reason,
                     hp_before=snap["current_hp"], hp_after=snap["current_hp"], maximum_hp=snap["maximum_hp"],
                     metadata={"hit_type": pending.hit_type, "source": pending.source, "reason": continuity_reason})
-            elif self.authoritative_sam_actions and self._contact_continuity is not None and pending.source == "direct" and self.state.is_ko:
+            elif self.authoritative_sam_actions and self._contact_continuity is not None and pending.source in {"direct", "npc"} and self.state.is_ko:
                 result = EventResult(False, "hit_ignored", "Contact withheld while KO.",
                     hp_before=snap["current_hp"], hp_after=snap["current_hp"], maximum_hp=snap["maximum_hp"],
                     metadata={"hit_type": pending.hit_type, "source": pending.source, "reason": "actor_ko"})
@@ -782,7 +810,7 @@ class BridgeController:
                 # receiver. Never turn a verified canonical TB18.2 hit into an
                 # external/mixed signal solely because of that unrelated tag.
                 external_source = bool(self._current_external_damage_source(t))
-                if pending.source == "direct" and self.prefer_native_protocol21_hits:
+                if pending.source == "npc" or (pending.source == "direct" and self.prefer_native_protocol21_hits):
                     external_source = False
                 self.telemetry["hit_event"] = pending.hit_type
                 self.telemetry["damage_source_enemy"] = source_enemy
@@ -802,9 +830,14 @@ class BridgeController:
                         "hit_type": pending.hit_type,
                         "source": pending.source,
                         "source_enemy": source_enemy,
+                        "npc_intent": pending.source == "npc",
                         "external_damage_source": external_source,
                     },
                 )
+            elif pending.source == "npc":
+                result = EventResult(False, "hit_ignored", "NPC Contact held: Sam authority unavailable.",
+                    hp_before=snap["current_hp"], hp_after=snap["current_hp"], maximum_hp=snap["maximum_hp"],
+                    metadata={"hit_type": pending.hit_type, "source": "npc", "npc_intent": True})
             elif pending.external_health_owns_damage:
                 result = EventResult(
                     True,

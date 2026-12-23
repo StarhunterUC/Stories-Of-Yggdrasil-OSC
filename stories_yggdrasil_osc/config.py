@@ -106,7 +106,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "pvp_source_label": "",
         "pvp_source_vrchat_user_id": "",
         "pvp_source_avatar_id": "",
-        "unclassified_contacts_are_enemy": True,
+        "unclassified_contacts_are_enemy": False,
     },
     "npc_mode": {
         "enabled": False,
@@ -153,6 +153,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "hit_average": "SoY_HitAverage",
         "hit_strong": "SoY_HitStrong",
         "hit_critical": "SoY_HitCritical",
+        "avatar_npc_mode": "SoY_IsNPC",
+        "npc_hit_weak": "SoY_NpcHitWeak",
+        "npc_hit_average": "SoY_NpcHitAverage",
+        "npc_hit_strong": "SoY_NpcHitStrong",
+        "npc_hit_critical": "SoY_NpcHitCritical",
         "external_hit_weak": "SoY_ExternalHitWeak",
         "external_hit_average": "SoY_ExternalHitAverage",
         "hit_blocked": "SoY_HitBlocked",
@@ -367,7 +372,7 @@ def load_config() -> dict[str, Any]:
         combat_authority.setdefault("pvp_source_label", "")
         combat_authority.setdefault("pvp_source_vrchat_user_id", "")
         combat_authority.setdefault("pvp_source_avatar_id", "")
-        combat_authority.setdefault("unclassified_contacts_are_enemy", True)
+        combat_authority["unclassified_contacts_are_enemy"] = False
         npc_cfg = config.setdefault("npc_mode", {})
         npc_cfg.setdefault("attacker_user_id", "")
         npc_cfg.setdefault("attacker_char_name", "")

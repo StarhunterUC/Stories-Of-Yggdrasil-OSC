@@ -4,6 +4,13 @@ import ctypes
 import os
 import sys
 from typing import Any
+from pathlib import Path
+
+# The private artifact ships this marker next to its EXE. Even direct launch
+# uses its own local profile, never the installed stable client's files.
+if getattr(sys, 'frozen', False) and (Path(sys.executable).parent / 'NPC_MODE_DEV_ONLY.marker').is_file():
+    os.environ['SOY_NPC_DEV_TEST'] = '1'
+    os.environ['APPDATA'] = str(Path(os.environ.get('LOCALAPPDATA') or (Path.home() / 'AppData' / 'Local')) / 'StoriesOSC-TB19-NPC-DevProfile')
 
 from stories_yggdrasil_osc.tls_runtime import configure_tls_runtime
 

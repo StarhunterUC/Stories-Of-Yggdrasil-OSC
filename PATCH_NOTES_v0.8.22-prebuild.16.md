@@ -1,0 +1,1 @@
+Development artifact only. Explicit TB19.4 NPC melee tiers, fail-closed identity routing, repeated Contact suppression, no local NPC damage fallback. See NPC_MODE_DEV_TEST.md for isolation and VRChat acceptance. Do not publish as a release.

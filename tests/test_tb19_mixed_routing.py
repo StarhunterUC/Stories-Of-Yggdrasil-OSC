@@ -11,6 +11,7 @@ from stories_yggdrasil_osc.session_authority import SessionAuthority
 class MixedRoutingTests(unittest.TestCase):
     def setUp(self):
         self.app = StoriesOSCApp.__new__(StoriesOSCApp)
+        self.app.controller = NS(telemetry={"avatar_npc_mode": False})
         self.app.remote_state = {
             "osc_release":{"protocol":21,"handshake_revision":11},
             "mixed_npc_session":True, "combat_runtime_id":"a"*32,

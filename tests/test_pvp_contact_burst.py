@@ -8,6 +8,7 @@ from stories_yggdrasil_osc.app import StoriesOSCApp
 class PvPBurstSuppressionTests(unittest.TestCase):
     def setUp(self):
         self.app = StoriesOSCApp.__new__(StoriesOSCApp)
+        self.app.controller = SimpleNamespace(telemetry={"avatar_npc_mode": False})
         self.app.avatar_compatibility = SimpleNamespace(protocol=21)
         self.app.config = {"npc_mode": {"enabled": False}}
         self.app.remote_state = {"profile_mode": "player"}
@@ -17,6 +18,11 @@ class PvPBurstSuppressionTests(unittest.TestCase):
         self.app.sam_client = SimpleNamespace(pvp_attack_attempt=lambda tier, eid: self.sent.append((tier, eid)))
         self.app._append_activity = lambda kind, message: self.activity.append((kind, message))
         self.result = SimpleNamespace(metadata={"tier": "strong"})
+
+    def test_avatar_npc_intent_blocks_ordinary_player_attempt(self):
+        self.app.controller.telemetry["avatar_npc_mode"] = True
+        self.app._submit_pvp_attack_attempt(self.result)
+        self.assertEqual(self.sent, [])
 
     def test_same_swing_contacts_submit_once(self):
         with patch("stories_yggdrasil_osc.app.time.monotonic", side_effect=[20.0, 20.1, 20.2, 21.0]):

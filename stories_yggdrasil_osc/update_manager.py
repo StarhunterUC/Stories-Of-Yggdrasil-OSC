@@ -143,6 +143,9 @@ class UpdateManager:
             return True
 
     def check(self, repo: str, asset_pattern: str = "", channel: str = "stable") -> None:
+        if os.getenv("SOY_NPC_DEV_TEST") == "1":
+            self._emit("update_error", False, "Updates are disabled in the isolated NPC development artifact.")
+            return
         if not self._set_busy(True):
             return
         threading.Thread(
@@ -153,6 +156,9 @@ class UpdateManager:
         ).start()
 
     def download_and_install(self, release: dict[str, Any]) -> None:
+        if os.getenv("SOY_NPC_DEV_TEST") == "1":
+            self._emit("update_error", False, "Updates are disabled in the isolated NPC development artifact.")
+            return
         if not self._set_busy(True):
             return
         threading.Thread(
