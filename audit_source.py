@@ -192,7 +192,7 @@ required_markers = {
     ],
     "tests/test_prebuild_0821.py": [
         "test_canonical_friendly_contact_is_not_reclassified_as_npc",
-        "test_external_unclassified_contact_keeps_enemy_fallback",
+        "test_external_unclassified_contact_fails_closed",
         "test_protocol20_external_source_is_not_treated_as_canonical_friendly",
         "test_enable_npc_mode_commits_runtime_switch_without_attacker",
     ],

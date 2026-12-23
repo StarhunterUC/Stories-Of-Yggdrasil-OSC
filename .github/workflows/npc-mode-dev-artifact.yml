@@ -4,6 +4,8 @@ on:
     branches: [fix/npc-source-routing-prebuild16]
 permissions:
   contents: read
+env:
+  PYTHONUTF8: "1"
 jobs:
   build:
     runs-on: windows-latest
@@ -17,7 +19,9 @@ jobs:
       - name: Verify source and NPC transport
         run: |
           python -m compileall -q main.py stories_yggdrasil_osc
+          if ($LASTEXITCODE -ne 0) { throw "Python compile failed" }
           python -m pytest tests/test_npc_source_routing.py tests/test_npc_transport.py tests/test_npc_dev_isolation.py -q
+          if ($LASTEXITCODE -ne 0) { throw "NPC transport tests failed" }
           python audit_source.py
       - name: Run all regressions before packaging
         run: python -m pytest tests -q

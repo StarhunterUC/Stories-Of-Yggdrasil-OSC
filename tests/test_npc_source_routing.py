@@ -10,7 +10,7 @@ sys.path.insert(0, str(ROOT))
 from stories_yggdrasil_osc.combat_authority import CombatCatalog, CombatSourceHint, build_incoming_contact_event, classify_incoming_contact, new_event_id
 
 # The production methods are compiled unchanged without opening Tk/VRChat.
-parsed = ast.parse((ROOT/'stories_yggdrasil_osc/app.py').read_text())
+parsed = ast.parse((ROOT/'stories_yggdrasil_osc/app.py').read_text(encoding='utf-8'))
 cls = next(n for n in parsed.body if isinstance(n, ast.ClassDef) and n.name=='StoriesOSCApp')
 methods = [n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in {'_submit_authoritative_contact','_report_source_hold'}]
 assert len(methods)==2
