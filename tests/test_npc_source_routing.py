@@ -77,6 +77,17 @@ class Tests(unittest.TestCase):
         f=Fixture(ready=False);f.hit(True);self.held(f,'source_authority_unavailable')
     def test_old_server_no_diagnostic_payload(self):
         f=Fixture();f.combat_catalog.capabilities={};f.hit(True);self.assertEqual(f.calls,[]);self.assertEqual(f.consumed,1)
+    def test_new_explicit_npc_marker_does_not_use_selected_profile(self):
+        f=Fixture('Dire Rat');f.hit(source='npc',npc_intent=True);self.held(f,'npc_identity_missing')
+    def test_new_explicit_mapped_npc_marker(self):
+        f=Fixture(hint=hint());f.hit(source='npc',npc_intent=True)
+        self.assertEqual(f.calls[0][1]['source']['avatar_id'],'avtr_rat')
+        self.assertEqual(f.calls[0][1]['source']['kind'],'npc')
+    def test_new_explicit_unregistered_npc_marker(self):
+        f=Fixture('Dire Rat',hint(avatar='avtr_unknown'));f.hit(source='npc',npc_intent=True);self.held(f,'npc_unregistered')
+    def test_new_explicit_npc_marker_never_uses_npc_target_fallback(self):
+        f=Fixture(hint=hint());f.config['npc_mode']={'enabled':True}
+        f.hit(source='npc',npc_intent=True);self.held(f,'source_unclassified')
     def test_future_npc_intent_no_pvp(self):
         f=Fixture();f.hit(npc_intent=True);self.held(f,'npc_identity_missing')
 

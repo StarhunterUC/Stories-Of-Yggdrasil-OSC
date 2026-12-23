@@ -845,6 +845,12 @@ class StoriesOSCApp:
                         self._append_activity("UPDATE", self.avatar_compatibility.block_reason())
                     return
 
+            if parameter_name in {"SoY_IsNPC", "SoY_NpcHitWeak", "SoY_NpcHitAverage", "SoY_NpcHitStrong", "SoY_NpcHitCritical"}:
+                if not self.avatar_compatibility.supports_npc_contact_intent:
+                    if self.avatar_compatibility.block_notice_due(parameter_name):
+                        self._append_activity("UPDATE", "NPC Mode requires a verified TB19.4+ Protocol 21 avatar marker.")
+                    return
+
         self.controller.handle_osc(event.address, event.values, event.received_at_monotonic)
 
     def _handle_combat_identity_osc(self, event: OSCEvent) -> None:
@@ -915,6 +921,9 @@ class StoriesOSCApp:
         )
 
     def _submit_helpful_item_touch(self, result: EventResult) -> bool:
+        if getattr(self.controller, "telemetry", {}).get("avatar_npc_mode", False):
+            self._append_activity("ITEM HOLD", "Avatar NPC Mode supports melee only; no player item use submitted.")
+            return True
         item_id = int(result.metadata.get("item_id", 0) or 0)
         if not is_physical_helpful_item(item_id):
             return False
@@ -1018,6 +1027,10 @@ class StoriesOSCApp:
                 vrc_trigger=is_vrc_trigger,
             )
         elif result.accepted and result.event == "telemetry":
+            if "avatar_npc_mode" in result.metadata:
+                self._invalidate_contact_context()
+                self._append_activity("COMBAT", "Avatar NPC intent " + ("enabled (melee only)" if result.metadata["avatar_npc_mode"] else "disabled"))
+                return
             if "enemy_mode" in result.metadata:
                 value = bool(result.metadata.get("enemy_mode"))
                 self.enemy_mode_pending_value = value
@@ -1104,6 +1117,9 @@ class StoriesOSCApp:
             return
         # A KO target must still be able to receive Raise/Arise contacts.
         # Caster checks here are only a local precaution; Sam.py checks every effect.
+        if direction == "attempt" and getattr(self.controller, "telemetry", {}).get("avatar_npc_mode", False):
+            self._append_activity("COMBAT HOLD", "NPC Mode does not submit Player paired abilities.")
+            return
         if direction == "attempt" and getattr(self.state, "is_ko", False):
             self._append_activity("COMBAT HOLD", f"Paired {tier}: caster is KO.")
             return
@@ -1155,6 +1171,9 @@ class StoriesOSCApp:
         return True
 
     def _submit_pvp_attack_attempt(self, result: EventResult) -> bool:
+        if getattr(self.controller, "telemetry", {}).get("avatar_npc_mode", False):
+            self._append_activity("COMBAT HOLD", "Player attack attempt held: avatar NPC Mode active.")
+            return True
         if SessionAuthority.from_state(getattr(self, "remote_state", {})).mixed:
             return self._submit_mixed_melee(result, receipt=False)
         if self.avatar_compatibility.protocol != 21:
@@ -1207,6 +1226,10 @@ class StoriesOSCApp:
 
     def _submit_authoritative_contact(self, result: EventResult) -> bool:
         """Native NPC intent never enters the player pairing or legacy fallback."""
+        npc_intent = bool(result.metadata.get("npc_intent", False))
+        if npc_intent and (SessionAuthority.from_state(getattr(self, "remote_state", {})).mixed
+                or bool(self.config.get("npc_mode", {}).get("enabled", False))):
+            return self._report_source_hold("source_unclassified", "NPC Contact held — explicit NPC melee cannot enter a mixed or NPC-target Player receipt path.", str(result.metadata.get("hit_type") or "average"))
         if SessionAuthority.from_state(getattr(self, "remote_state", {})).mixed:
             # Existing staff-scoped mixed sessions use their own authenticated
             # paired runtime. Do not inject manually attributed NPC damage here.
@@ -1227,7 +1250,7 @@ class StoriesOSCApp:
         if tier not in {"weak", "average", "strong", "critical"}:
             return self._report_source_hold("source_unclassified", "Contact held — invalid hit tier.", "average")
         route, reason = classify_incoming_contact(source_enemy=source_enemy, canonical=canonical,
-            npc_intent=bool(result.metadata.get("npc_intent", False)), hint_kind=hint_kind,
+            npc_intent=npc_intent, hint_kind=hint_kind,
             npc_selected=bool(str(authority.get("incoming_npc_enemy_name") or "").strip()), protocol=protocol)
         if not self._combat_endpoint_ready():
             return self._report_source_hold("source_authority_unavailable", "Contact held — combat identity catalog unavailable; no legacy damage fallback.", tier)
@@ -1248,6 +1271,8 @@ class StoriesOSCApp:
             self.sam_client.pvp_hit_receipt(tier, event_id)
             self._append_activity("COMBAT", f"{tier.title()} Player-side Contact — awaiting authenticated match as {event_id}.")
             return True
+        if npc_intent and hint_kind != "npc":
+            return self._report_source_hold("npc_identity_missing", "NPC melee held — the NPC tier is not a source identity; current exact NPC Avatar ID is required.", tier)
         event_id = new_event_id("contact")
         payload, message, metadata = build_incoming_contact_event(event_id=event_id, tier=tier,
             source_enemy=route == "npc", catalog=self.combat_catalog, authority_config=authority, hint=hint)
