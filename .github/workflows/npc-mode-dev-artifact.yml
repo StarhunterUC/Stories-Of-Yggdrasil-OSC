@@ -1,0 +1,45 @@
+name: NPC Mode Windows DEV artifact (no publish)
+on:
+  push:
+    branches: [fix/npc-source-routing-prebuild16]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install build requirements
+        run: python -m pip install -r requirements-build.txt
+      - name: Verify source and NPC transport
+        run: |
+          python -m compileall -q main.py stories_yggdrasil_osc
+          python -m pytest tests/test_npc_source_routing.py tests/test_npc_transport.py tests/test_npc_dev_isolation.py -q
+          python audit_source.py
+      - name: Run all regressions before packaging
+        run: python -m pytest tests -q
+      - name: Build private Windows artifact
+        shell: pwsh
+        run: |
+          pyinstaller --noconfirm --clean "Stories Of Yggdrasil OSC.spec"
+          if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed" }
+          $root = "npc-dev/Stories Of Yggdrasil OSC"
+          New-Item -ItemType Directory -Force -Path $root | Out-Null
+          Copy-Item "dist/Stories Of Yggdrasil OSC/*" $root -Recurse -Force
+          Copy-Item version.json, NPC_MODE_DEV_TEST.md, NPC_MODE_DEV_ONLY.marker, Launch-NPC-DEV-Test.cmd $root -Force
+          $zip = "SOY-Desktop-0.8.22-prebuild.16-NPC-DEV-ONLY.zip"
+          Compress-Archive -Path $root -DestinationPath $zip -Force
+          python -c "from pathlib import Path; from stories_yggdrasil_osc.update_manager import validate_update_archive; validate_update_archive(Path('$zip'), '0.8.22-prebuild.16')"
+          if ($LASTEXITCODE -ne 0) { throw "Archive verification failed" }
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $zip" | Set-Content "$zip.sha256" -Encoding ascii
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SOY-Desktop-prebuild.16-NPC-DEV-ONLY
+          path: |
+            SOY-Desktop-0.8.22-prebuild.16-NPC-DEV-ONLY.zip
+            SOY-Desktop-0.8.22-prebuild.16-NPC-DEV-ONLY.zip.sha256
+          retention-days: 14
